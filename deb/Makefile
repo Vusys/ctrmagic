@@ -1,0 +1,78 @@
+DEVICE ?= ipad
+DEVICE_USER ?= root
+DEVICE_PORT ?= 22
+PACKAGE_ID = com.local.ctrm-compat
+VERSION = 1.0.0
+
+SSH = ssh -p $(DEVICE_PORT) $(DEVICE_USER)@$(DEVICE)
+SCP = scp -P $(DEVICE_PORT)
+
+PREBUILT = prebuilt
+STAGE = stage
+
+.PHONY: build-on-device package deploy clean
+
+## build-on-device: compile iOS7Stubs.dylib + patch_binary on the iPad, copy back
+build-on-device:
+	@echo "==> Uploading sources to device..."
+	$(SSH) "mkdir -p /tmp/ctrm-build"
+	$(SCP) ../stubs/iOS7Stubs.m ../stubs/patch_binary.c $(DEVICE_USER)@$(DEVICE):/tmp/ctrm-build/
+
+	@echo "==> Compiling on device..."
+	$(SSH) "\
+		cd /tmp/ctrm-build && \
+		clang -arch armv7 -dynamiclib -fno-objc-arc -lobjc \
+			-framework CoreFoundation \
+			-o iOS7Stubs.dylib iOS7Stubs.m \
+			-Wl,-install_name,/Library/MobileSubstrate/DynamicLibraries/iOS7Stubs.dylib && \
+		ldid -S iOS7Stubs.dylib && \
+		clang -arch armv7 -o patch_binary patch_binary.c && \
+		ldid -S patch_binary && \
+		echo 'Build OK'"
+
+	@echo "==> Fetching binaries..."
+	mkdir -p $(PREBUILT)
+	$(SCP) $(DEVICE_USER)@$(DEVICE):/tmp/ctrm-build/iOS7Stubs.dylib $(PREBUILT)/
+	$(SCP) $(DEVICE_USER)@$(DEVICE):/tmp/ctrm-build/patch_binary $(PREBUILT)/
+
+	@echo "==> Build complete. Binaries in $(PREBUILT)/"
+
+## package: assemble staging tree and build .deb
+package:
+	@test -f $(PREBUILT)/iOS7Stubs.dylib || { echo "Error: run 'make build-on-device' first"; exit 1; }
+	@test -f $(PREBUILT)/patch_binary || { echo "Error: run 'make build-on-device' first"; exit 1; }
+
+	rm -rf $(STAGE)
+	mkdir -p $(STAGE)/DEBIAN
+	mkdir -p $(STAGE)/Library/MobileSubstrate/DynamicLibraries
+	mkdir -p $(STAGE)/usr/lib
+	mkdir -p $(STAGE)/usr/bin
+
+	# Control files
+	cp DEBIAN/control $(STAGE)/DEBIAN/
+	cp DEBIAN/postinst $(STAGE)/DEBIAN/
+	cp DEBIAN/prerm $(STAGE)/DEBIAN/
+	chmod 755 $(STAGE)/DEBIAN/postinst $(STAGE)/DEBIAN/prerm
+
+	# MobileSubstrate tweak (hooks + patcher)
+	cp $(PREBUILT)/iOS7Stubs.dylib $(STAGE)/Library/MobileSubstrate/DynamicLibraries/
+	cp ../stubs/iOS7Stubs.plist $(STAGE)/Library/MobileSubstrate/DynamicLibraries/
+
+	# dyld replacement library (same dylib, loaded as StoreKit substitute)
+	cp $(PREBUILT)/iOS7Stubs.dylib $(STAGE)/usr/lib/
+
+	# Standalone patcher tool
+	cp $(PREBUILT)/patch_binary $(STAGE)/usr/bin/
+
+	dpkg-deb -b $(STAGE) $(PACKAGE_ID)_$(VERSION)_iphoneos-arm.deb
+	@echo "==> Package: $(PACKAGE_ID)_$(VERSION)_iphoneos-arm.deb"
+
+## deploy: build package, copy to device, install
+deploy: package
+	$(SCP) $(PACKAGE_ID)_$(VERSION)_iphoneos-arm.deb $(DEVICE_USER)@$(DEVICE):/tmp/
+	$(SSH) "dpkg -i /tmp/$(PACKAGE_ID)_$(VERSION)_iphoneos-arm.deb"
+	@echo "==> Deployed. Install the IPA and tap the app icon."
+
+## clean: remove build artifacts
+clean:
+	rm -rf $(STAGE) $(PREBUILT) *.deb

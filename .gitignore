@@ -17,3 +17,8 @@ extracted/
 
 # Compiled binaries
 patch_binary
+
+# Deb packaging
+deb/prebuilt/
+deb/stage/
+*.deb

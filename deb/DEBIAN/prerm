@@ -1,0 +1,20 @@
+#!/bin/bash
+# Restore original binary from backup on package removal
+
+BINARY=$(ls /var/mobile/Applications/*/ctrm.premium.app/ctrm.premium 2>/dev/null | head -1)
+
+if [ -n "$BINARY" ] && [ -f "${BINARY}.bak" ]; then
+    echo "Restoring original binary from backup..."
+    cp "${BINARY}.bak" "$BINARY"
+    ldid -S "$BINARY"
+    rm -f "${BINARY}.bak"
+    echo "Original binary restored."
+else
+    echo "No backup found or app not installed — skipping restore."
+fi
+
+# Respring to unload the tweak
+echo "Respringing..."
+killall -9 SpringBoard 2>/dev/null || true
+
+exit 0

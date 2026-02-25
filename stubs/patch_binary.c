@@ -1,8 +1,8 @@
 /*
  * patch_binary.c - Patch Cut the Rope: Magic binary for iOS 6 compatibility
  *
- * Replaces the StoreKit LC_LOAD_DYLIB path with /tmp/s.dylib so that
- * dyld loads our stub library instead of the real StoreKit framework
+ * Replaces the StoreKit LC_LOAD_DYLIB path with /usr/lib/iOS7Stubs.dylib
+ * so that dyld loads our stub library instead of the real StoreKit framework
  * (which lacks the iOS 7+ symbols the app needs).
  *
  * Usage: patch_binary <path-to-ctrm.premium>
@@ -135,12 +135,12 @@ static int patch_storekit_in_slice(uint8_t *base, uint32_t slice_offset, uint32_
 int main(int argc, char *argv[]) {
     if (argc < 2) {
         fprintf(stderr, "Usage: %s <path-to-ctrm.premium> [replacement-path]\n", argv[0]);
-        fprintf(stderr, "  replacement-path defaults to /tmp/s.dylib\n");
+        fprintf(stderr, "  replacement-path defaults to /usr/lib/iOS7Stubs.dylib\n");
         return 1;
     }
 
     const char *binary_path = argv[1];
-    const char *replacement = argc > 2 ? argv[2] : "/tmp/s.dylib";
+    const char *replacement = argc > 2 ? argv[2] : "/usr/lib/iOS7Stubs.dylib";
 
     /* Open and mmap the binary */
     int fd = open(binary_path, O_RDWR);

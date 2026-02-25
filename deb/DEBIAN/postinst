@@ -1,0 +1,10 @@
+#!/bin/bash
+# Sign dylibs after installation
+ldid -S /Library/MobileSubstrate/DynamicLibraries/iOS7Stubs.dylib
+ldid -S /usr/lib/iOS7Stubs.dylib
+ldid -S /usr/bin/patch_binary
+
+echo "CTRM iOS 6 Compatibility installed."
+echo "Install the IPA and tap the app icon — the binary will be patched automatically on first launch."
+
+exit 0

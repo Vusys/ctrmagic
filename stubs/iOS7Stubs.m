@@ -8,6 +8,11 @@
 #include <mach-o/dyld.h>
 #include <dlfcn.h>
 #include <pthread.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <dirent.h>
 
 #ifndef NS_ROOT_CLASS
 #define NS_ROOT_CLASS __attribute__((objc_root_class))
@@ -861,7 +866,257 @@ static void rebindSymbolsInImage(const struct mach_header *header, intptr_t slid
     debugLog(buf);
 }
 
+// ============================================
+// SpringBoard patcher — patches CTRM binary on first launch
+// ============================================
+
+// Mach-O constants (matching patch_binary.c)
+#define PB_MH_MAGIC      0xfeedface
+#define PB_FAT_CIGAM     0xcafebabe
+#define PB_CPU_TYPE_ARM   12
+#define PB_CPU_SUBTYPE_ARM_V7  9
+#define PB_LC_LOAD_DYLIB  0xc
+
+static uint32_t pb_swap32(uint32_t v) {
+    return ((v & 0xFF) << 24) | ((v & 0xFF00) << 8) |
+           ((v & 0xFF0000) >> 8) | ((v & 0xFF000000) >> 24);
+}
+
+static const char *REPLACEMENT_DYLIB = "/usr/lib/iOS7Stubs.dylib";
+
+static char *findCTRMBinary(void) {
+    static char path[512];
+    DIR *d = opendir("/var/mobile/Applications");
+    if (!d) { debugLog("SB: cannot open /var/mobile/Applications"); return NULL; }
+
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        snprintf(path, sizeof(path),
+                 "/var/mobile/Applications/%s/ctrm.premium.app/ctrm.premium",
+                 ent->d_name);
+        if (access(path, F_OK) == 0) {
+            closedir(d);
+            debugLog("SB: found binary");
+            return path;
+        }
+    }
+    closedir(d);
+    debugLog("SB: CTRM binary not found");
+    return NULL;
+}
+
+static int ctrmBinaryNeedsPatching(const char *path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+
+    struct stat st;
+    if (fstat(fd, &st) < 0) { close(fd); return 0; }
+
+    uint8_t *data = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (data == MAP_FAILED) return 0;
+
+    // Find the armv7 slice
+    uint32_t magic = *(uint32_t *)data;
+    uint8_t *slice = NULL;
+    uint32_t ncmds = 0;
+
+    if (magic == PB_FAT_CIGAM) {
+        uint32_t narch = pb_swap32(*(uint32_t *)(data + 4));
+        uint8_t *arch_ptr = data + 8;
+        for (uint32_t i = 0; i < narch; i++) {
+            uint32_t cputype = pb_swap32(*(uint32_t *)(arch_ptr));
+            uint32_t cpusubtype = pb_swap32(*(uint32_t *)(arch_ptr + 4));
+            uint32_t offset = pb_swap32(*(uint32_t *)(arch_ptr + 8));
+            if (cputype == PB_CPU_TYPE_ARM && (cpusubtype & 0xFF) == PB_CPU_SUBTYPE_ARM_V7) {
+                slice = data + offset;
+                break;
+            }
+            arch_ptr += 20; // sizeof(fat_arch)
+        }
+    } else if (magic == PB_MH_MAGIC) {
+        slice = data;
+    }
+
+    int needs = 0;
+    if (slice && *(uint32_t *)slice == PB_MH_MAGIC) {
+        ncmds = *(uint32_t *)(slice + 16); // mach_header.ncmds
+        uint8_t *cmd = slice + 28; // sizeof(mach_header)
+        for (uint32_t i = 0; i < ncmds; i++) {
+            uint32_t cmd_type = *(uint32_t *)cmd;
+            uint32_t cmdsize = *(uint32_t *)(cmd + 4);
+            if (cmd_type == PB_LC_LOAD_DYLIB) {
+                uint32_t name_off = *(uint32_t *)(cmd + 8);
+                const char *name = (const char *)(cmd + name_off);
+                if (strstr(name, "StoreKit")) { needs = 1; break; }
+            }
+            cmd += cmdsize;
+        }
+    }
+
+    munmap(data, st.st_size);
+    return needs;
+}
+
+static int patchCTRMBinaryOnDisk(const char *path) {
+    debugLog("SB: patching binary...");
+
+    // Back up original
+    char bak[520];
+    snprintf(bak, sizeof(bak), "%s.bak", path);
+    if (access(bak, F_OK) != 0) {
+        // No backup yet — create one by copying
+        int src = open(path, O_RDONLY);
+        if (src < 0) { debugLog("SB: cannot open binary for backup"); return -1; }
+        int dst = open(bak, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+        if (dst < 0) { close(src); debugLog("SB: cannot create backup"); return -1; }
+        char buf[4096];
+        ssize_t n;
+        while ((n = read(src, buf, sizeof(buf))) > 0) write(dst, buf, n);
+        close(src);
+        close(dst);
+        debugLog("SB: backup created");
+    }
+
+    int fd = open(path, O_RDWR);
+    if (fd < 0) { debugLog("SB: cannot open binary for patching"); return -1; }
+
+    struct stat st;
+    if (fstat(fd, &st) < 0) { close(fd); return -1; }
+
+    uint8_t *data = mmap(NULL, st.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (data == MAP_FAILED) { debugLog("SB: mmap failed"); return -1; }
+
+    // Find armv7 slice
+    uint32_t magic = *(uint32_t *)data;
+    uint8_t *slice = NULL;
+
+    if (magic == PB_FAT_CIGAM) {
+        uint32_t narch = pb_swap32(*(uint32_t *)(data + 4));
+        uint8_t *arch_ptr = data + 8;
+        for (uint32_t i = 0; i < narch; i++) {
+            uint32_t cputype = pb_swap32(*(uint32_t *)(arch_ptr));
+            uint32_t cpusubtype = pb_swap32(*(uint32_t *)(arch_ptr + 4));
+            uint32_t offset = pb_swap32(*(uint32_t *)(arch_ptr + 8));
+            if (cputype == PB_CPU_TYPE_ARM && (cpusubtype & 0xFF) == PB_CPU_SUBTYPE_ARM_V7) {
+                slice = data + offset;
+                break;
+            }
+            arch_ptr += 20;
+        }
+    } else if (magic == PB_MH_MAGIC) {
+        slice = data;
+    }
+
+    int result = -1;
+    if (slice && *(uint32_t *)slice == PB_MH_MAGIC) {
+        uint32_t ncmds = *(uint32_t *)(slice + 16);
+        uint8_t *cmd = slice + 28;
+        for (uint32_t i = 0; i < ncmds; i++) {
+            uint32_t cmd_type = *(uint32_t *)cmd;
+            uint32_t cmdsize = *(uint32_t *)(cmd + 4);
+            if (cmd_type == PB_LC_LOAD_DYLIB) {
+                uint32_t name_off = *(uint32_t *)(cmd + 8);
+                char *name = (char *)(cmd + name_off);
+                if (strstr(name, "StoreKit")) {
+                    uint32_t name_space = cmdsize - name_off;
+                    uint32_t new_len = strlen(REPLACEMENT_DYLIB) + 1;
+                    if (new_len <= name_space) {
+                        memset(name, 0, name_space);
+                        memcpy(name, REPLACEMENT_DYLIB, new_len);
+                        debugLog("SB: StoreKit path replaced");
+                        result = 0;
+                    } else {
+                        debugLog("SB: replacement path too long!");
+                    }
+                    break;
+                }
+            }
+            cmd += cmdsize;
+        }
+    }
+
+    msync(data, st.st_size, MS_SYNC);
+    munmap(data, st.st_size);
+
+    if (result == 0) {
+        // Re-sign with ldid
+        char cmd_buf[600];
+        snprintf(cmd_buf, sizeof(cmd_buf), "ldid -S '%s'", path);
+        system(cmd_buf);
+        debugLog("SB: binary re-signed");
+    }
+    return result;
+}
+
+// SpringBoard hook: intercept app launches
+static IMP g_original_SB_launch = NULL;
+
+static void hooked_SB_launch(id self, SEL _cmd) {
+    // Get the app's bundle identifier
+    SEL bundleIdSel = sel_registerName("leafIdentifier");
+    id bundleId = ((id(*)(id,SEL))objc_msgSend)(self, bundleIdSel);
+    if (!bundleId) bundleId = ((id(*)(id,SEL))objc_msgSend)(self, sel_registerName("applicationBundleID"));
+
+    const char *bid = bundleId ? ((const char*(*)(id,SEL))objc_msgSend)(bundleId, sel_registerName("UTF8String")) : "";
+
+    if (bid && strcmp(bid, "com.zeptolab.ctrm") == 0) {
+        debugLog("SB: CTRM launch detected");
+        char *binary = findCTRMBinary();
+        if (binary && ctrmBinaryNeedsPatching(binary)) {
+            debugLog("SB: binary needs patching — patching now");
+            patchCTRMBinaryOnDisk(binary);
+        } else if (binary) {
+            debugLog("SB: binary already patched");
+        }
+    }
+
+    // Call original
+    if (g_original_SB_launch) {
+        ((void(*)(id,SEL))g_original_SB_launch)(self, _cmd);
+    }
+}
+
+static void installSpringBoardHook(void) {
+    debugLog("SB: installing SpringBoard launch hook");
+    Class iconClass = objc_getClass("SBApplicationIcon");
+    if (!iconClass) iconClass = objc_getClass("SBIconView");
+    if (iconClass) {
+        SEL launchSel = sel_registerName("launch");
+        Method m = class_getInstanceMethod(iconClass, launchSel);
+        if (m) {
+            g_original_SB_launch = method_setImplementation(m, (IMP)hooked_SB_launch);
+            debugLog("SB: hooked launch on SBApplicationIcon/SBIconView");
+        } else {
+            // Try SBIconController
+            Class ctrlClass = objc_getClass("SBIconController");
+            if (ctrlClass) {
+                SEL openSel = sel_registerName("_launchIcon:");
+                m = class_getInstanceMethod(ctrlClass, openSel);
+                if (m) {
+                    g_original_SB_launch = method_setImplementation(m, (IMP)hooked_SB_launch);
+                    debugLog("SB: hooked _launchIcon: on SBIconController");
+                }
+            }
+        }
+    }
+    if (!g_original_SB_launch) {
+        debugLog("SB: WARNING — could not hook any launch method");
+    }
+}
+
 __attribute__((constructor(1))) static void earlyInit(void) {
+    const char *prog = getprogname();
+    int inSpringBoard = (prog && strstr(prog, "SpringBoard"));
+
+    if (inSpringBoard) {
+        debugLog("=== iOS7Stubs loaded into SpringBoard ===");
+        installSpringBoardHook();
+        return; // Do NOT install CTRM hooks in SpringBoard
+    }
+
     debugLog("constructor");
     installHooks();
 
