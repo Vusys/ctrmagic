@@ -1,0 +1,12 @@
+# App binaries and extracted data
+*.ipa
+extracted/
+*.bin
+*.dylib
+
+# Device logs
+*.log
+
+# Temp files
+*.o
+*.dSYM/
