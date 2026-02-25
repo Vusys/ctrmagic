@@ -28,7 +28,16 @@ build-on-device:
 	@echo "==> Compiling on device..."
 	$(SSH) "\
 		cd /tmp/ctrm-build && \
-		clang -arch armv7 -dynamiclib -fno-objc-arc -lobjc \
+		echo 'void __dummy(void){}' > dummy.c && \
+		clang -arch armv7 -dynamiclib \
+			-install_name /System/Library/Frameworks/UIKit.framework/UIKit \
+			-o libUIKit_stub.dylib dummy.c && \
+		clang -arch armv7 -dynamiclib \
+			-install_name /System/Library/Frameworks/CoreTelephony.framework/CoreTelephony \
+			-o libCoreTelephony_stub.dylib dummy.c && \
+		clang -arch armv7 -dynamiclib -fno-objc-arc -lobjc -Wl,-undefined,dynamic_lookup \
+			-Wl,-reexport_library,libUIKit_stub.dylib \
+			-Wl,-reexport_library,libCoreTelephony_stub.dylib \
 			-o iOS7Stubs.dylib iOS7Stubs.m \
 			-Wl,-install_name,/Library/MobileSubstrate/DynamicLibraries/iOS7Stubs.dylib \
 			-compatibility_version 1.0.0 -current_version 1.0.0 && \

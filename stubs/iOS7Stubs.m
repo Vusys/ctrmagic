@@ -179,6 +179,100 @@ static void my_objc_exception_throw(id exception) {
     __builtin_unreachable();
 }
 
+// ============================================
+// Branch SDK + OneSignal neutralization
+// These SDKs use iOS 7+/8+ APIs that crash on iOS 6 (CoreFoundation SIGTRAP)
+// Crash chain: ThirdPartyHelper -> OneSignal init -> OneSignalTrackIAP canTrack -> CF crash
+// ============================================
+
+// Branch: hook class methods
+static id hooked_Branch_getInstance(id self, SEL _cmd) {
+    debugLog("Branch getInstance -> nil (neutralized)");
+    return nil;
+}
+
+static id hooked_Branch_getInstanceWithKey(id self, SEL _cmd, id key) {
+    debugLog("Branch getInstance: -> nil (neutralized)");
+    return nil;
+}
+
+// OneSignal: hook instance init methods (these are instance methods, NOT class methods)
+static id hooked_OneSignal_init_instance(id self, SEL _cmd, id launchOptions, id appId,
+                                          id handler, signed char autoRegister) {
+    debugLog("OneSignal initWithLaunchOptions:appId:handleNotification:autoRegister: -> no-op");
+    return self;
+}
+
+static id hooked_OneSignal_init_short(id self, SEL _cmd, id launchOptions) {
+    debugLog("OneSignal initWithLaunchOptions: -> no-op");
+    return self;
+}
+
+static id hooked_OneSignal_init_appId(id self, SEL _cmd, id launchOptions, id appId) {
+    debugLog("OneSignal initWithLaunchOptions:appId: -> no-op");
+    return self;
+}
+
+// OneSignalTrackIAP: the specific method that crashes into CoreFoundation
+static signed char hooked_OneSignalTrackIAP_canTrack(id self, SEL _cmd) {
+    debugLog("OneSignalTrackIAP canTrack -> NO (neutralized)");
+    return 0;
+}
+
+// OneSignal defaultClient class method
+static id hooked_OneSignal_defaultClient(id self, SEL _cmd) {
+    debugLog("OneSignal defaultClient -> nil (neutralized)");
+    return nil;
+}
+
+static int sdkHooksInstalled = 0;
+
+static void installSDKHooks(void) {
+    if (sdkHooksInstalled) return;
+
+    // --- Branch SDK ---
+    Class branchClass = objc_getClass("Branch");
+    if (branchClass) {
+        Class branchMeta = object_getClass(branchClass);
+        Method m;
+        m = class_getInstanceMethod(branchMeta, sel_registerName("getInstance"));
+        if (m) { method_setImplementation(m, (IMP)hooked_Branch_getInstance); debugLog("Hooked +[Branch getInstance]"); }
+        m = class_getInstanceMethod(branchMeta, sel_registerName("getInstance:"));
+        if (m) { method_setImplementation(m, (IMP)hooked_Branch_getInstanceWithKey); debugLog("Hooked +[Branch getInstance:]"); }
+    }
+
+    // --- OneSignal SDK ---
+    Class oneSignalClass = objc_getClass("OneSignal");
+    if (oneSignalClass) {
+        Class oneSignalMeta = object_getClass(oneSignalClass);
+        Method m;
+
+        // Class methods
+        m = class_getInstanceMethod(oneSignalMeta, sel_registerName("defaultClient"));
+        if (m) { method_setImplementation(m, (IMP)hooked_OneSignal_defaultClient); debugLog("Hooked +[OneSignal defaultClient]"); }
+
+        // Instance methods (the actual init chain)
+        m = class_getInstanceMethod(oneSignalClass, sel_registerName("initWithLaunchOptions:appId:handleNotification:autoRegister:"));
+        if (m) { method_setImplementation(m, (IMP)hooked_OneSignal_init_instance); debugLog("Hooked -[OneSignal initWithLaunchOptions:appId:handleNotification:autoRegister:]"); }
+        m = class_getInstanceMethod(oneSignalClass, sel_registerName("initWithLaunchOptions:appId:"));
+        if (m) { method_setImplementation(m, (IMP)hooked_OneSignal_init_appId); debugLog("Hooked -[OneSignal initWithLaunchOptions:appId:]"); }
+        m = class_getInstanceMethod(oneSignalClass, sel_registerName("initWithLaunchOptions:"));
+        if (m) { method_setImplementation(m, (IMP)hooked_OneSignal_init_short); debugLog("Hooked -[OneSignal initWithLaunchOptions:]"); }
+
+        sdkHooksInstalled = 1;
+    } else {
+        debugLog("OneSignal class not yet available");
+    }
+
+    // --- OneSignalTrackIAP --- the specific crash point
+    Class trackIAPClass = objc_getClass("OneSignalTrackIAP");
+    if (trackIAPClass) {
+        Class trackIAPMeta = object_getClass(trackIAPClass);
+        Method m = class_getInstanceMethod(trackIAPMeta, sel_registerName("canTrack"));
+        if (m) { method_setImplementation(m, (IMP)hooked_OneSignalTrackIAP_canTrack); debugLog("Hooked +[OneSignalTrackIAP canTrack]"); }
+    }
+}
+
 // DDLog hooks - CocoaLumberjack crashes in DDLogMessage init on iOS 6
 // because dispatch_queue_get_label or other APIs return unexpected values
 static IMP g_original_DDLog_log = nil;
@@ -306,6 +400,72 @@ static void installHooks(void) {
                           (IMP)stub_beginBackgroundTaskWithName, "I@:@@?");
             debugLog("Added -[UIApplication beginBackgroundTaskWithName:expirationHandler:]");
         }
+    }
+
+    // Neutralize Branch SDK + OneSignal (crash on iOS 6 due to iOS 7+ CF APIs)
+    installSDKHooks();
+
+    // Add missing methods to MPMoviePlayerControllerOld (iOS 6 internal variant
+    // lacks MPMediaPlayback protocol and newer MPMoviePlayerController API)
+    Class mpOldClass = objc_getClass("MPMoviePlayerControllerOld");
+    if (mpOldClass) {
+        struct { const char *name; const char *types; IMP impl; } mpMethods[] = {
+            {"prepareToPlay",                "v@:",   imp_implementationWithBlock(^(id s){})},
+            {"setControlStyle:",             "v@:i",  imp_implementationWithBlock(^(id s, int v){})},
+            {"controlStyle",                 "i@:",   imp_implementationWithBlock(^int(id s){ return 0; })},
+            {"setShouldAutoplay:",           "v@:c",  imp_implementationWithBlock(^(id s, signed char v){})},
+            {"shouldAutoplay",               "c@:",   imp_implementationWithBlock(^signed char(id s){ return 1; })},
+            {"setScalingMode:",              "v@:i",  imp_implementationWithBlock(^(id s, int v){})},
+            {"scalingMode",                  "i@:",   imp_implementationWithBlock(^int(id s){ return 0; })},
+            {"setFullscreen:animated:",      "v@:cc", imp_implementationWithBlock(^(id s, signed char f, signed char a){})},
+            {"setFullscreen:",               "v@:c",  imp_implementationWithBlock(^(id s, signed char v){})},
+            {"isFullscreen",                 "c@:",   imp_implementationWithBlock(^signed char(id s){ return 0; })},
+            {"setMovieSourceType:",          "v@:i",  imp_implementationWithBlock(^(id s, int v){})},
+            {"movieSourceType",              "i@:",   imp_implementationWithBlock(^int(id s){ return 0; })},
+            {"setAllowsAirPlay:",            "v@:c",  imp_implementationWithBlock(^(id s, signed char v){})},
+            {"allowsAirPlay",                "c@:",   imp_implementationWithBlock(^signed char(id s){ return 0; })},
+            {"isPreparedToPlay",             "c@:",   imp_implementationWithBlock(^signed char(id s){ return 0; })},
+            {"currentPlaybackTime",          "d@:",   imp_implementationWithBlock(^double(id s){ return 0; })},
+            {"setCurrentPlaybackTime:",      "v@:d",  imp_implementationWithBlock(^(id s, double v){})},
+            {"currentPlaybackRate",          "f@:",   imp_implementationWithBlock(^float(id s){ return 1.0f; })},
+            {"setCurrentPlaybackRate:",      "v@:f",  imp_implementationWithBlock(^(id s, float v){})},
+            {"setRepeatMode:",               "v@:i",  imp_implementationWithBlock(^(id s, int v){})},
+            {"repeatMode",                   "i@:",   imp_implementationWithBlock(^int(id s){ return 0; })},
+            {"readyForDisplay",              "c@:",   imp_implementationWithBlock(^signed char(id s){ return 0; })},
+            {"setEndPlaybackTime:",          "v@:d",  imp_implementationWithBlock(^(id s, double v){})},
+            {"endPlaybackTime",              "d@:",   imp_implementationWithBlock(^double(id s){ return -1; })},
+            {"setInitialPlaybackTime:",      "v@:d",  imp_implementationWithBlock(^(id s, double v){})},
+            {"initialPlaybackTime",          "d@:",   imp_implementationWithBlock(^double(id s){ return -1; })},
+            // view: return an empty UIView (for ad player view hierarchy)
+            {"view",                         "@@:",   imp_implementationWithBlock(^id(id s){
+                Class UIView = objc_getClass("UIView");
+                id v = ((id(*)(Class,SEL))objc_msgSend)(UIView, sel_registerName("alloc"));
+                return ((id(*)(id,SEL))objc_msgSend)(v, sel_registerName("init"));
+            })},
+            {"backgroundView",               "@@:",  imp_implementationWithBlock(^id(id s){ return nil; })},
+            {"play",                         "v@:",   imp_implementationWithBlock(^(id s){})},
+            {"pause",                        "v@:",   imp_implementationWithBlock(^(id s){})},
+            {"stop",                         "v@:",   imp_implementationWithBlock(^(id s){})},
+            {"playbackState",                "i@:",   imp_implementationWithBlock(^int(id s){ return 0; })},
+            {"loadState",                    "I@:",   imp_implementationWithBlock(^unsigned(id s){ return 0; })},
+            {"duration",                     "d@:",   imp_implementationWithBlock(^double(id s){ return 0; })},
+            {"timedMetadata",                "@@:",   imp_implementationWithBlock(^id(id s){ return nil; })},
+            {"accessLog",                    "@@:",   imp_implementationWithBlock(^id(id s){ return nil; })},
+            {"errorLog",                     "@@:",   imp_implementationWithBlock(^id(id s){ return nil; })},
+            {"setUseApplicationAudioSession:", "v@:c", imp_implementationWithBlock(^(id s, signed char v){})},
+            {"useApplicationAudioSession",   "c@:",   imp_implementationWithBlock(^signed char(id s){ return 1; })},
+        };
+        int added = 0;
+        for (unsigned i = 0; i < sizeof(mpMethods)/sizeof(mpMethods[0]); i++) {
+            SEL sel = sel_registerName(mpMethods[i].name);
+            if (!class_getInstanceMethod(mpOldClass, sel)) {
+                class_addMethod(mpOldClass, sel, mpMethods[i].impl, mpMethods[i].types);
+                added++;
+            }
+        }
+        char buf[64];
+        snprintf(buf, sizeof(buf), "Added %d methods to MPMoviePlayerControllerOld", added);
+        debugLog(buf);
     }
 
     // Hook DDLog to prevent crash in CocoaLumberjack
@@ -447,6 +607,10 @@ static void imageLoadedCallback(const struct mach_header *mh, intptr_t slide) {
     // Try to install late hooks every time a new image is loaded
     if (!lateHooksInstalled) {
         installLateHooks();
+    }
+    // Also try to install SDK hooks if not yet done
+    if (!sdkHooksInstalled) {
+        installSDKHooks();
     }
 }
 
@@ -647,6 +811,41 @@ static id _queue = nil;
 @end
 
 // ============================================
+// NSUserActivity methods (iOS 8+)
+// Used by Branch SDK for Universal Links / Spotlight
+// ============================================
+SAFE_STUB_SIZED(NSUserActivity, 64)
+@implementation NSUserActivity (M)
+- (id)initWithActivityType:(id)type { return self; }
+- (id)activityType { return nil; }
+- (id)title { return nil; }
+- (void)setTitle:(id)t {}
+- (id)userInfo { return nil; }
+- (void)setUserInfo:(id)d {}
+- (id)webpageURL { return nil; }
+- (void)setWebpageURL:(id)u {}
+- (signed char)isEligibleForSearch { return 0; }
+- (void)setEligibleForSearch:(signed char)v {}
+- (signed char)isEligibleForHandoff { return 0; }
+- (void)setEligibleForHandoff:(signed char)v {}
+- (signed char)isEligibleForPublicIndexing { return 0; }
+- (void)setEligibleForPublicIndexing:(signed char)v {}
+- (void)becomeCurrent {}
+- (void)resignCurrent {}
+- (void)invalidate {}
+- (void)setDelegate:(id)d {}
+- (id)delegate { return nil; }
+- (void)setNeedsSave:(signed char)v {}
+- (void)addUserInfoEntriesFromDictionary:(id)d {}
+- (id)requiredUserInfoKeys { return nil; }
+- (void)setRequiredUserInfoKeys:(id)k {}
+- (id)keywords { return nil; }
+- (void)setKeywords:(id)k {}
+- (id)contentAttributeSet { return nil; }
+- (void)setContentAttributeSet:(id)a {}
+@end
+
+// ============================================
 // NSURLSessionConfiguration methods
 // Real: instanceSize=192
 // ============================================
@@ -839,6 +1038,42 @@ const char *SKErrorDomain = "SKErrorDomain";
 const char *SKStoreProductParameterITunesItemIdentifier = "SKStoreProductParameterITunesItemIdentifier";
 
 // ============================================
+// iOS 7+ constants missing on iOS 6
+// Our dylib re-exports UIKit/CoreTelephony, so dyld finds these at the
+// correct library ordinal without needing flat namespace.
+// ============================================
+
+// UIKit activity types (iOS 7+)
+__attribute__((visibility("default"))) id UIActivityTypeAddToReadingList = @"com.apple.UIKit.activity.AddToReadingList";
+__attribute__((visibility("default"))) id UIActivityTypePostToFlickr    = @"com.apple.UIKit.activity.PostToFlickr";
+__attribute__((visibility("default"))) id UIActivityTypePostToVimeo     = @"com.apple.UIKit.activity.PostToVimeo";
+__attribute__((visibility("default"))) id UIActivityTypePostToTencentWeibo = @"com.apple.UIKit.activity.TencentWeibo";
+__attribute__((visibility("default"))) id UIActivityTypeAirDrop         = @"com.apple.UIKit.activity.AirDrop";
+// iOS 9+
+__attribute__((visibility("default"))) id UIActivityTypeOpenInIBooks    = @"com.apple.UIKit.activity.OpenInIBooks";
+
+// UIKit launch options (iOS 8+)
+__attribute__((visibility("default"))) id UIApplicationLaunchOptionsUserActivityDictionaryKey = @"UIApplicationLaunchOptionsUserActivityDictionaryKey";
+__attribute__((visibility("default"))) id UIApplicationLaunchOptionsUserActivityTypeKey = @"UIApplicationLaunchOptionsUserActivityTypeKey";
+
+// Foundation user activity (iOS 8+)
+__attribute__((visibility("default"))) id NSUserActivityTypeBrowsingWeb = @"NSUserActivityTypeBrowsingWeb";
+
+// CoreTelephony radio access technology constants (iOS 7+)
+__attribute__((visibility("default"))) id CTRadioAccessTechnologyGPRS          = @"CTRadioAccessTechnologyGPRS";
+__attribute__((visibility("default"))) id CTRadioAccessTechnologyEdge          = @"CTRadioAccessTechnologyEdge";
+__attribute__((visibility("default"))) id CTRadioAccessTechnologyWCDMA         = @"CTRadioAccessTechnologyWCDMA";
+__attribute__((visibility("default"))) id CTRadioAccessTechnologyHSDPA         = @"CTRadioAccessTechnologyHSDPA";
+__attribute__((visibility("default"))) id CTRadioAccessTechnologyHSUPA         = @"CTRadioAccessTechnologyHSUPA";
+__attribute__((visibility("default"))) id CTRadioAccessTechnologyCDMA1x        = @"CTRadioAccessTechnologyCDMA1x";
+__attribute__((visibility("default"))) id CTRadioAccessTechnologyCDMAEVDORev0  = @"CTRadioAccessTechnologyCDMAEVDORev0";
+__attribute__((visibility("default"))) id CTRadioAccessTechnologyCDMAEVDORevA  = @"CTRadioAccessTechnologyCDMAEVDORevA";
+__attribute__((visibility("default"))) id CTRadioAccessTechnologyCDMAEVDORevB  = @"CTRadioAccessTechnologyCDMAEVDORevB";
+__attribute__((visibility("default"))) id CTRadioAccessTechnologyeHRPD         = @"CTRadioAccessTechnologyeHRPD";
+__attribute__((visibility("default"))) id CTRadioAccessTechnologyLTE           = @"CTRadioAccessTechnologyLTE";
+__attribute__((visibility("default"))) id CTRadioAccessTechnologyDidChangeNotification = @"CTRadioAccessTechnologyDidChangeNotification";
+
+// ============================================
 // Mini-fishhook: Rebind lazy symbol pointers
 // Patches the __DATA,__la_symbol_ptr section to redirect missing symbols
 // ============================================
@@ -984,15 +1219,21 @@ static char *findCTRMBinary(void) {
     return NULL;
 }
 
-// Frameworks that have no dylib binary on iOS 6.1.3 — loading these will crash dyld
-static const char *MISSING_FRAMEWORKS[] = {
-    "StoreKit", "Accounts", "AdSupport", "Social", "WebKit"
+// Frameworks to redirect through our stubs dylib.
+// Category A: completely absent on iOS 6 (no dylib in shared cache)
+// Category B: present on iOS 6 but missing iOS 7+ symbols — our dylib
+//             re-exports the real framework and adds the missing symbols
+static const char *REDIRECT_FRAMEWORKS[] = {
+    // Category A: absent
+    "StoreKit", "Accounts", "AdSupport", "Social", "WebKit",
+    // Category B: present but need iOS 7+ symbol additions (re-exported)
+    "UIKit", "CoreTelephony"
 };
-#define NUM_MISSING_FRAMEWORKS (sizeof(MISSING_FRAMEWORKS) / sizeof(MISSING_FRAMEWORKS[0]))
+#define NUM_REDIRECT_FRAMEWORKS (sizeof(REDIRECT_FRAMEWORKS) / sizeof(REDIRECT_FRAMEWORKS[0]))
 
-static int isMissingFramework(const char *dylib_path) {
-    for (unsigned i = 0; i < NUM_MISSING_FRAMEWORKS; i++) {
-        if (strstr(dylib_path, MISSING_FRAMEWORKS[i])) return 1;
+static int isRedirectFramework(const char *dylib_path) {
+    for (unsigned i = 0; i < NUM_REDIRECT_FRAMEWORKS; i++) {
+        if (strstr(dylib_path, REDIRECT_FRAMEWORKS[i])) return 1;
     }
     return 0;
 }
@@ -1039,7 +1280,7 @@ static int ctrmBinaryNeedsPatching(const char *path) {
             if (cmd_type == PB_LC_LOAD_DYLIB) {
                 uint32_t name_off = *(uint32_t *)(cmd + 8);
                 const char *name = (const char *)(cmd + name_off);
-                if (isMissingFramework(name)) { needs = 1; break; }
+                if (isRedirectFramework(name)) { needs = 1; break; }
             }
             cmd += cmdsize;
         }
@@ -1110,7 +1351,7 @@ static int patchCTRMBinaryOnDisk(const char *path) {
             if (cmd_type == PB_LC_LOAD_DYLIB) {
                 uint32_t name_off = *(uint32_t *)(cmd + 8);
                 char *name = (char *)(cmd + name_off);
-                if (isMissingFramework(name)) {
+                if (isRedirectFramework(name)) {
                     uint32_t name_space = cmdsize - name_off;
                     uint32_t new_len = strlen(REPLACEMENT_DYLIB) + 1;
                     if (new_len <= name_space) {

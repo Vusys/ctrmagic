@@ -1,9 +1,10 @@
 /*
  * patch_binary.c - Patch Cut the Rope: Magic binary for iOS 6 compatibility
  *
- * Replaces LC_LOAD_DYLIB paths for frameworks missing on iOS 6 (StoreKit,
- * Accounts, AdSupport, Social, WebKit) with /usr/lib/iOS7Stubs.dylib so that
- * dyld loads our stub library instead of crashing.
+ * Replaces LC_LOAD_DYLIB paths for frameworks that are missing or need
+ * iOS 7+ symbol additions on iOS 6 with /usr/lib/iOS7Stubs.dylib.
+ * Our stubs dylib re-exports UIKit/CoreTelephony so existing symbols
+ * are still found, while adding missing iOS 7+ constants.
  *
  * Usage: patch_binary <path-to-ctrm-binary>
  *
@@ -77,15 +78,19 @@ static uint32_t swap32(uint32_t v) {
            ((v & 0xFF000000) >> 24);
 }
 
-/* Frameworks that have no dylib binary on iOS 6.1.3 */
-static const char *missing_frameworks[] = {
-    "StoreKit", "Accounts", "AdSupport", "Social", "WebKit"
+/* Frameworks to redirect through iOS7Stubs.dylib:
+ * - Absent on iOS 6: StoreKit, Accounts, AdSupport, Social, WebKit
+ * - Present but missing iOS 7+ symbols: UIKit, CoreTelephony
+ *   (our dylib re-exports these so existing symbols still resolve) */
+static const char *redirect_frameworks[] = {
+    "StoreKit", "Accounts", "AdSupport", "Social", "WebKit",
+    "UIKit", "CoreTelephony"
 };
-#define NUM_MISSING (sizeof(missing_frameworks) / sizeof(missing_frameworks[0]))
+#define NUM_REDIRECT (sizeof(redirect_frameworks) / sizeof(redirect_frameworks[0]))
 
-static int is_missing_framework(const char *path) {
-    for (unsigned i = 0; i < NUM_MISSING; i++) {
-        if (strstr(path, missing_frameworks[i])) return 1;
+static int is_redirect_framework(const char *path) {
+    for (unsigned i = 0; i < NUM_REDIRECT; i++) {
+        if (strstr(path, redirect_frameworks[i])) return 1;
     }
     return 0;
 }
@@ -111,7 +116,7 @@ static int patch_missing_dylibs_in_slice(uint8_t *base, uint32_t slice_offset, u
             struct dylib_command *dc = (struct dylib_command *)cmd_ptr;
             char *name = (char *)cmd_ptr + dc->dylib.name_offset;
 
-            if (is_missing_framework(name)) {
+            if (is_redirect_framework(name)) {
                 printf("  Found: %s\n", name);
 
                 /* Calculate available space for the new path */
@@ -137,7 +142,7 @@ static int patch_missing_dylibs_in_slice(uint8_t *base, uint32_t slice_offset, u
     }
 
     if (!patched) {
-        fprintf(stderr, "Error: No missing-framework LC_LOAD_DYLIB entries found\n");
+        fprintf(stderr, "Error: No redirect-framework LC_LOAD_DYLIB entries found\n");
         return -1;
     }
 
