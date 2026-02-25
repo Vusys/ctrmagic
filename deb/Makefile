@@ -2,10 +2,17 @@ DEVICE ?= ipad
 DEVICE_USER ?= root
 DEVICE_PORT ?= 22
 PACKAGE_ID = com.local.ctrm-compat
-VERSION = 1.0.0
+VERSION = 1.0.1
 
-SSH = ssh -p $(DEVICE_PORT) $(DEVICE_USER)@$(DEVICE)
-SCP = scp -P $(DEVICE_PORT)
+DEVICE_PASS ?=
+
+ifdef DEVICE_PASS
+  SSH = sshpass -p $(DEVICE_PASS) ssh -p $(DEVICE_PORT) -o StrictHostKeyChecking=no $(DEVICE_USER)@$(DEVICE)
+  SCP = sshpass -p $(DEVICE_PASS) scp -P $(DEVICE_PORT) -o StrictHostKeyChecking=no
+else
+  SSH = ssh -p $(DEVICE_PORT) $(DEVICE_USER)@$(DEVICE)
+  SCP = scp -P $(DEVICE_PORT)
+endif
 
 PREBUILT = prebuilt
 STAGE = stage
@@ -22,11 +29,11 @@ build-on-device:
 	$(SSH) "\
 		cd /tmp/ctrm-build && \
 		clang -arch armv7 -dynamiclib -fno-objc-arc -lobjc \
-			-framework CoreFoundation \
 			-o iOS7Stubs.dylib iOS7Stubs.m \
-			-Wl,-install_name,/Library/MobileSubstrate/DynamicLibraries/iOS7Stubs.dylib && \
+			-Wl,-install_name,/Library/MobileSubstrate/DynamicLibraries/iOS7Stubs.dylib \
+			-compatibility_version 1.0.0 -current_version 1.0.0 && \
 		ldid -S iOS7Stubs.dylib && \
-		clang -arch armv7 -o patch_binary patch_binary.c && \
+		clang -arch armv7 -L/var/sdk/usr/lib -o patch_binary patch_binary.c && \
 		ldid -S patch_binary && \
 		echo 'Build OK'"
 
@@ -64,7 +71,7 @@ package:
 	# Standalone patcher tool
 	cp $(PREBUILT)/patch_binary $(STAGE)/usr/bin/
 
-	dpkg-deb -b $(STAGE) $(PACKAGE_ID)_$(VERSION)_iphoneos-arm.deb
+	dpkg-deb -Zgzip -b $(STAGE) $(PACKAGE_ID)_$(VERSION)_iphoneos-arm.deb
 	@echo "==> Package: $(PACKAGE_ID)_$(VERSION)_iphoneos-arm.deb"
 
 ## deploy: build package, copy to device, install

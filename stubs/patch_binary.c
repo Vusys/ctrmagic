@@ -168,7 +168,7 @@ int main(int argc, char *argv[]) {
     uint32_t magic = *(uint32_t *)data;
     int result = -1;
 
-    if (magic == FAT_CIGAM) {
+    if (magic == FAT_MAGIC) {
         /* FAT binary - big-endian header, find the armv7 slice */
         struct fat_header *fh = (struct fat_header *)data;
         uint32_t narch = swap32(fh->nfat_arch);

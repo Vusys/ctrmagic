@@ -452,7 +452,15 @@ static void imageLoadedCallback(const struct mach_header *mh, intptr_t slide) {
 
 NS_ROOT_CLASS @interface _iOS7StubsHooker { Class isa; } + (void)load; @end
 @implementation _iOS7StubsHooker
-+ (void)load { debugLog("+load"); installHooks(); }
++ (void)load {
+    const char *prog = getprogname();
+    if (prog && strstr(prog, "SpringBoard")) {
+        debugLog("+load (SpringBoard — skipping hooks)");
+        return;
+    }
+    debugLog("+load");
+    installHooks();
+}
 @end
 
 // ============================================
@@ -872,7 +880,7 @@ static void rebindSymbolsInImage(const struct mach_header *header, intptr_t slid
 
 // Mach-O constants (matching patch_binary.c)
 #define PB_MH_MAGIC      0xfeedface
-#define PB_FAT_CIGAM     0xcafebabe
+#define PB_FAT_MAGIC     0xbebafeca
 #define PB_CPU_TYPE_ARM   12
 #define PB_CPU_SUBTYPE_ARM_V7  9
 #define PB_LC_LOAD_DYLIB  0xc
@@ -922,7 +930,7 @@ static int ctrmBinaryNeedsPatching(const char *path) {
     uint8_t *slice = NULL;
     uint32_t ncmds = 0;
 
-    if (magic == PB_FAT_CIGAM) {
+    if (magic == PB_FAT_MAGIC) {
         uint32_t narch = pb_swap32(*(uint32_t *)(data + 4));
         uint8_t *arch_ptr = data + 8;
         for (uint32_t i = 0; i < narch; i++) {
@@ -993,7 +1001,7 @@ static int patchCTRMBinaryOnDisk(const char *path) {
     uint32_t magic = *(uint32_t *)data;
     uint8_t *slice = NULL;
 
-    if (magic == PB_FAT_CIGAM) {
+    if (magic == PB_FAT_MAGIC) {
         uint32_t narch = pb_swap32(*(uint32_t *)(data + 4));
         uint8_t *arch_ptr = data + 8;
         for (uint32_t i = 0; i < narch; i++) {

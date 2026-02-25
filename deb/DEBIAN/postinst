@@ -1,5 +1,10 @@
 #!/bin/bash
-# Sign dylibs after installation
+# Fix ownership and sign dylibs after installation
+chown root:wheel /Library/MobileSubstrate/DynamicLibraries/iOS7Stubs.dylib
+chown root:wheel /Library/MobileSubstrate/DynamicLibraries/iOS7Stubs.plist
+chown root:wheel /usr/lib/iOS7Stubs.dylib
+chown root:wheel /usr/bin/patch_binary
+
 ldid -S /Library/MobileSubstrate/DynamicLibraries/iOS7Stubs.dylib
 ldid -S /usr/lib/iOS7Stubs.dylib
 ldid -S /usr/bin/patch_binary
