@@ -15,15 +15,26 @@
 // Logging infrastructure
 // ============================================
 
-#define LOG_PATH "/var/mobile/Documents/ctrm_api_trace.log"
+#define LOG_FILENAME "ctrm_api_trace.log"
 #define MAX_LOG_SIZE (10 * 1024 * 1024) // 10MB cap
 
 static FILE *g_logFile = nil;
 static int g_logCount = 0;
+static char g_logPath[512] = {0};
 
 static void openLog(void) {
     if (!g_logFile) {
-        g_logFile = fopen(LOG_PATH, "a");
+        if (g_logPath[0] == '\0') {
+            // Resolve at runtime: use HOME env which points to the app's sandbox container
+            const char *home = getenv("HOME");
+            if (home) {
+                snprintf(g_logPath, sizeof(g_logPath), "%s/Documents/%s", home, LOG_FILENAME);
+            } else {
+                // fallback
+                snprintf(g_logPath, sizeof(g_logPath), "/tmp/%s", LOG_FILENAME);
+            }
+        }
+        g_logFile = fopen(g_logPath, "a");
     }
 }
 
@@ -244,11 +255,13 @@ static void h_SKProductsRequest_start(id self, SEL _cmd) {
 // WKWebView hooks
 // ============================================
 
-static id h_WKWebView_initFrame(id self, SEL _cmd, struct {float x,y,w,h;} frame, id config) {
+typedef struct { float x, y, w, h; } CGRectF;
+
+static id h_WKWebView_initFrame(id self, SEL _cmd, CGRectF frame, id config) {
     traceLog("TRACE -[WKWebView initWithFrame:{%.0f,%.0f,%.0f,%.0f} configuration:%p]",
              frame.x, frame.y, frame.w, frame.h, config);
     IMP orig = getOriginal("WKWebView", "initWithFrame:configuration:", NO);
-    return ((id(*)(id,SEL,struct{float x,y,w,h;},id))orig)(self, _cmd, frame, config);
+    return ((id(*)(id,SEL,CGRectF,id))orig)(self, _cmd, frame, config);
 }
 
 // ============================================

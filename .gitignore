@@ -10,3 +10,10 @@ extracted/
 # Temp files
 *.o
 *.dSYM/
+
+# Crash logs
+*.plist
+!stubs/iOS7Stubs.plist
+
+# Compiled binaries
+patch_binary

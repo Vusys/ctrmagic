@@ -1,8 +1,13 @@
-// iOS7Stubs - Version 7 with better version string
+// iOS7Stubs - v9: Hook objc_exception_throw to catch IMA SDK @throw
+// Provides stub implementations of iOS 7+ classes for iOS 6.1.3
 #include <objc/runtime.h>
 #include <objc/message.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <string.h>
+#include <mach-o/dyld.h>
+#include <dlfcn.h>
+#include <pthread.h>
 
 #ifndef NS_ROOT_CLASS
 #define NS_ROOT_CLASS __attribute__((objc_root_class))
@@ -13,7 +18,10 @@ static void debugLog(const char *msg) {
     if (f) { fprintf(f, "%s\n", msg); fclose(f); }
 }
 
-// Global version string - use 7.1.2 for proper format
+// ============================================
+// Version spoofing hooks
+// ============================================
+
 static id g_fakeVersion = nil;
 static IMP g_original_systemVersion = nil;
 
@@ -25,7 +33,6 @@ static void createFakeVersion(void) {
         SEL initSel = sel_registerName("initWithUTF8String:");
         id str = ((id(*)(Class,SEL))objc_msgSend)(NSString, allocSel);
         g_fakeVersion = ((id(*)(id,SEL,const char*))objc_msgSend)(str, initSel, "7.1.2");
-        // Retain multiple times to prevent deallocation
         ((id(*)(id,SEL))objc_msgSend)(g_fakeVersion, sel_registerName("retain"));
         ((id(*)(id,SEL))objc_msgSend)(g_fakeVersion, sel_registerName("retain"));
         ((id(*)(id,SEL))objc_msgSend)(g_fakeVersion, sel_registerName("retain"));
@@ -33,35 +40,171 @@ static void createFakeVersion(void) {
 }
 
 static id hooked_systemVersion(id self, SEL _cmd) {
-    debugLog(">>> systemVersion - returning 7.1.2 <<<");
     if (g_fakeVersion) return g_fakeVersion;
-    if (g_original_systemVersion) {
+    if (g_original_systemVersion)
         return ((id(*)(id,SEL))g_original_systemVersion)(self, _cmd);
-    }
     return nil;
 }
 
-static void hooked_verifyRuntimeVersion(id self, SEL _cmd) {
-    debugLog(">>> verifyRuntimeVersion BYPASSED <<<");
+static BOOL hooked_verifyRuntimeVersion(id self, SEL _cmd) {
+    debugLog(">>> verifyRuntimeVersion returning YES <<<");
+    return YES;
 }
 
-static id hooked_iOSVersion(id self, SEL _cmd) {
-    debugLog(">>> iOSVersion - returning 7.1.2 <<<");
-    return g_fakeVersion;
+static id hooked_iOSVersion(id self, SEL _cmd) { return g_fakeVersion; }
+
+static id hooked_minimalRuntimeVersion(id self, SEL _cmd) { return g_fakeVersion; }
+
+static void hooked_processVersionTooOldError(id self, SEL _cmd) {}
+
+static BOOL hooked_isPreiOS7Environment(id self, SEL _cmd) { return NO; }
+
+// Hook +[NSException raise:format:] class method
+static IMP g_original_NSException_class_raise = nil;
+
+static void hooked_NSException_class_raise(id self, SEL _cmd, id name, id format, ...) {
+    debugLog(">>> +[NSException raise:format:] HOOK CALLED <<<");
+
+    // Get the format string to check if IMA SDK
+    SEL utf8Sel = sel_registerName("UTF8String");
+    const char *nameStr = name ? ((const char*(*)(id,SEL))objc_msgSend)(name, utf8Sel) : "";
+
+    // Format the string to check the content
+    va_list args;
+    va_start(args, format);
+    Class NSString = objc_getClass("NSString");
+    SEL allocSel = sel_registerName("alloc");
+    SEL initFmtSel = sel_registerName("initWithFormat:arguments:");
+    id str = ((id(*)(Class,SEL))objc_msgSend)(NSString, allocSel);
+    str = ((id(*)(id,SEL,id,va_list))objc_msgSend)(str, initFmtSel, format, args);
+    va_end(args);
+
+    const char *reasonStr = str ? ((const char*(*)(id,SEL))objc_msgSend)(str, utf8Sel) : "";
+
+    if ((reasonStr && strstr(reasonStr, "IMA SDK")) ||
+        (nameStr && strstr(nameStr, "IMA"))) {
+        debugLog(">>> SUPPRESSED IMA SDK exception via +[NSException raise:format:] <<<");
+        return; // Suppress the exception
+    }
+
+    // Log what exception we're seeing
+    char buf[256];
+    snprintf(buf, sizeof(buf), "NSException raise: name=%s reason=%s", nameStr, reasonStr);
+    debugLog(buf);
+
+    // For non-IMA exceptions, raise with the already-formatted string
+    if (g_original_NSException_class_raise) {
+        // Call raise:format: with the pre-formatted string (no extra args)
+        ((void(*)(id,SEL,id,id))g_original_NSException_class_raise)(self, _cmd, name, str);
+    }
 }
 
-static id hooked_minimalRuntimeVersion(id self, SEL _cmd) {
-    debugLog(">>> minimalRuntimeVersion BYPASSED <<<");
-    return g_fakeVersion;
+// Hook -[NSException raise] to catch and suppress IMA SDK exceptions
+static IMP g_original_NSException_instance_raise = nil;
+
+static void hooked_NSException_instance_raise(id self, SEL _cmd) {
+    // Check if this is an IMA SDK exception by inspecting the reason
+    SEL reasonSel = sel_registerName("reason");
+    SEL utf8Sel = sel_registerName("UTF8String");
+
+    id reason = ((id(*)(id,SEL))objc_msgSend)(self, reasonSel);
+    const char *reasonStr = reason ? ((const char*(*)(id,SEL))objc_msgSend)(reason, utf8Sel) : "";
+
+    if (reasonStr && strstr(reasonStr, "IMA SDK")) {
+        debugLog(">>> SUPPRESSED IMA SDK exception via -[NSException raise] <<<");
+        return; // Don't raise - just return to caller
+    }
+
+    // For non-IMA exceptions, raise normally
+    if (g_original_NSException_instance_raise) {
+        ((void(*)(id,SEL))g_original_NSException_instance_raise)(self, _cmd);
+    }
 }
 
-static void hooked_processVersionTooOldError(id self, SEL _cmd) {
-    debugLog(">>> processVersionTooOldError BYPASSED <<<");
+// ============================================
+// C-level hook for objc_exception_throw
+// This catches @throw statements which bypass ObjC method dispatch
+// ============================================
+
+typedef void (*objc_exception_throw_t)(id exception);
+static objc_exception_throw_t orig_objc_exception_throw = NULL;
+
+static void my_objc_exception_throw(id exception) {
+    // Check if this is an IMA SDK exception
+    SEL reasonSel = sel_registerName("reason");
+    SEL nameSel = sel_registerName("name");
+    SEL utf8Sel = sel_registerName("UTF8String");
+
+    id reason = ((id(*)(id,SEL))objc_msgSend)(exception, reasonSel);
+    id name = ((id(*)(id,SEL))objc_msgSend)(exception, nameSel);
+    const char *reasonStr = reason ? ((const char*(*)(id,SEL))objc_msgSend)(reason, utf8Sel) : "";
+    const char *nameStr = name ? ((const char*(*)(id,SEL))objc_msgSend)(name, utf8Sel) : "";
+
+    char buf[512];
+    snprintf(buf, sizeof(buf), ">>> objc_exception_throw: name=%s reason=%s <<<", nameStr, reasonStr);
+    debugLog(buf);
+
+    // Suppress IMA SDK exceptions
+    if ((reasonStr && strstr(reasonStr, "IMA SDK")) ||
+        (reasonStr && strstr(reasonStr, "IMA sdk")) ||
+        (nameStr && strstr(nameStr, "IMA"))) {
+        debugLog(">>> SUPPRESSED IMA SDK exception - killing thread <<<");
+        pthread_exit(NULL);
+        __builtin_unreachable();
+    }
+
+    // Suppress unrecognized selector exceptions on background threads
+    // On the main thread, we can't kill it without crashing the app,
+    // so we only suppress on background/dispatch threads
+    if (reasonStr && strstr(reasonStr, "unrecognized selector")) {
+        if (!pthread_main_np()) {
+            debugLog(">>> SUPPRESSED unrecognized selector on background thread <<<");
+            pthread_exit(NULL);
+            __builtin_unreachable();
+        } else {
+            debugLog(">>> WARNING: unrecognized selector on MAIN thread - will crash <<<");
+        }
+    }
+
+    // For non-IMA exceptions, throw normally
+    if (orig_objc_exception_throw) {
+        orig_objc_exception_throw(exception);
+    }
+    // Should never reach here since objc_exception_throw is noreturn
+    __builtin_unreachable();
 }
 
-static BOOL hooked_isPreiOS7Environment(id self, SEL _cmd) {
-    debugLog(">>> isPreiOS7Environment - returning NO <<<");
-    return NO;
+// DDLog hooks - CocoaLumberjack crashes in DDLogMessage init on iOS 6
+// because dispatch_queue_get_label or other APIs return unexpected values
+static IMP g_original_DDLog_log = nil;
+
+static void hooked_DDLog_log(id self, SEL _cmd, BOOL async, int level, int flag,
+                              int context, id file, id function, int line,
+                              id tag, id format, ...) {
+    // No-op: suppress all DDLog messages to prevent crash in DDLogMessage init
+}
+
+static id hooked_DDLogMessage_init(id self, SEL _cmd, id msg, int level, int flag,
+                                    int context, id file, id function, int line,
+                                    id tag, int options, id timestamp) {
+    // Return self without initialization - prevents crash in string formatting
+    debugLog("DDLogMessage init BYPASSED");
+    return self;
+}
+
+// Stub for -[NSBundle appStoreReceiptURL] (iOS 7+)
+// Returns nil - no App Store receipt available on iOS 6
+static id stub_appStoreReceiptURL(id self, SEL _cmd) {
+    debugLog("NSBundle appStoreReceiptURL -> nil");
+    return nil;
+}
+
+// Stub for -[UIApplication beginBackgroundTaskWithName:expirationHandler:] (iOS 7+)
+// Calls the iOS 6 equivalent without the name parameter
+static unsigned int stub_beginBackgroundTaskWithName(id self, SEL _cmd, id name, id handler) {
+    debugLog("UIApplication beginBackgroundTaskWithName -> forwarding to iOS 6 API");
+    SEL ios6Sel = sel_registerName("beginBackgroundTaskWithExpirationHandler:");
+    return ((unsigned int(*)(id,SEL,id))objc_msgSend)(self, ios6Sel, handler);
 }
 
 static int hooksInstalled = 0;
@@ -76,7 +219,6 @@ static void installHooks(void) {
 
     Class uiDeviceClass = objc_getClass("UIDevice");
     if (uiDeviceClass) {
-        debugLog("Found UIDevice");
         Method m = class_getInstanceMethod(uiDeviceClass, sel_registerName("systemVersion"));
         if (m) {
             g_original_systemVersion = method_setImplementation(m, (IMP)hooked_systemVersion);
@@ -107,7 +249,200 @@ static void installHooks(void) {
         Method m = class_getInstanceMethod(bitClass, sel_registerName("isPreiOS7Environment"));
         if (m) method_setImplementation(m, (IMP)hooked_isPreiOS7Environment);
     }
+
+    // Hook both -[NSException raise] and +[NSException raise:format:]
+    Class nsExceptionClass = objc_getClass("NSException");
+    if (nsExceptionClass) {
+        // Instance method hook
+        Method m = class_getInstanceMethod(nsExceptionClass, sel_registerName("raise"));
+        if (m) {
+            IMP orig = method_setImplementation(m, (IMP)hooked_NSException_instance_raise);
+            g_original_NSException_instance_raise = orig;
+            debugLog("Hooked -[NSException raise]");
+        }
+        // Class method hook - need metaclass
+        Class metaClass = object_getClass((id)nsExceptionClass);
+        m = class_getInstanceMethod(metaClass, sel_registerName("raise:format:"));
+        if (m) {
+            g_original_NSException_class_raise = method_setImplementation(m, (IMP)hooked_NSException_class_raise);
+            debugLog("Hooked +[NSException raise:format:]");
+        } else {
+            debugLog("WARNING: +[NSException raise:format:] not found!");
+        }
+    }
+
+    // Add/replace -[NSBundle appStoreReceiptURL] (iOS 7+)
+    // The app binary may register this selector but the implementation doesn't work on iOS 6
+    Class nsBundleClass = objc_getClass("NSBundle");
+    if (nsBundleClass) {
+        SEL receiptSel = sel_registerName("appStoreReceiptURL");
+        Method existing = class_getInstanceMethod(nsBundleClass, receiptSel);
+        if (existing) {
+            // Replace existing (broken) implementation
+            method_setImplementation(existing, (IMP)stub_appStoreReceiptURL);
+            debugLog("Replaced -[NSBundle appStoreReceiptURL]");
+        } else {
+            class_addMethod(nsBundleClass, receiptSel,
+                          (IMP)stub_appStoreReceiptURL, "@@:");
+            debugLog("Added -[NSBundle appStoreReceiptURL]");
+        }
+    }
+
+    // Add -[UIApplication beginBackgroundTaskWithName:expirationHandler:] (iOS 7+)
+    Class uiAppClass = objc_getClass("UIApplication");
+    if (uiAppClass) {
+        SEL bgTaskSel = sel_registerName("beginBackgroundTaskWithName:expirationHandler:");
+        Method existing = class_getInstanceMethod(uiAppClass, bgTaskSel);
+        if (existing) {
+            method_setImplementation(existing, (IMP)stub_beginBackgroundTaskWithName);
+            debugLog("Replaced -[UIApplication beginBackgroundTaskWithName:expirationHandler:]");
+        } else {
+            class_addMethod(uiAppClass, bgTaskSel,
+                          (IMP)stub_beginBackgroundTaskWithName, "I@:@@?");
+            debugLog("Added -[UIApplication beginBackgroundTaskWithName:expirationHandler:]");
+        }
+    }
+
+    // Hook DDLog to prevent crash in CocoaLumberjack
+    // The crash is in DDLogMessage initWithMessage: which accesses nil pointers
+    // on iOS 6 due to missing dispatch queue label APIs
+    Class ddLogClass = objc_getClass("DDLog");
+    if (ddLogClass) {
+        Class metaClass = object_getClass(ddLogClass);
+        Method m = class_getInstanceMethod(metaClass, sel_registerName("log:level:flag:context:file:function:line:tag:format:"));
+        if (m) {
+            g_original_DDLog_log = method_setImplementation(m, (IMP)hooked_DDLog_log);
+            debugLog("Hooked DDLog log");
+        }
+    }
+
+    Class ddLogMessageClass = objc_getClass("DDLogMessage");
+    if (ddLogMessageClass) {
+        Method m = class_getInstanceMethod(ddLogMessageClass,
+            sel_registerName("initWithMessage:level:flag:context:file:function:line:tag:options:timestamp:"));
+        if (m) {
+            method_setImplementation(m, (IMP)hooked_DDLogMessage_init);
+            debugLog("Hooked DDLogMessage init");
+        }
+    }
+
+    // Hook objc_exception_throw at C level via MobileSubstrate's MSHookFunction
+    // This catches @throw statements which don't go through ObjC message dispatch
+    typedef void (*MSHookFunction_t)(void *symbol, void *replacement, void **original);
+    MSHookFunction_t MSHookFunction_ptr = NULL;
+
+    // First try RTLD_DEFAULT (already loaded)
+    MSHookFunction_ptr = (MSHookFunction_t)dlsym(RTLD_DEFAULT, "MSHookFunction");
+    if (MSHookFunction_ptr) {
+        debugLog("Found MSHookFunction via RTLD_DEFAULT");
+    } else {
+        // Try loading libsubstrate directly (the actual lib, not bootstrap)
+        void *ms = dlopen("/usr/lib/libsubstrate.dylib", RTLD_NOW);
+        if (ms) {
+            MSHookFunction_ptr = (MSHookFunction_t)dlsym(ms, "MSHookFunction");
+            if (MSHookFunction_ptr) {
+                debugLog("Found MSHookFunction via libsubstrate.dylib");
+            } else {
+                debugLog("WARNING: libsubstrate loaded but MSHookFunction not found");
+                // List what IS there
+                void *msh = dlsym(ms, "MSHookMessageEx");
+                if (msh) debugLog("  (MSHookMessageEx IS available)");
+                void *msf = dlsym(ms, "SubHookFunction");
+                if (msf) debugLog("  (SubHookFunction IS available)");
+            }
+        } else {
+            char buf[256];
+            snprintf(buf, sizeof(buf), "WARNING: dlopen libsubstrate failed: %s", dlerror());
+            debugLog(buf);
+        }
+    }
+
+    if (MSHookFunction_ptr) {
+        void *oet = dlsym(RTLD_DEFAULT, "objc_exception_throw");
+        if (oet) {
+            MSHookFunction_ptr(oet, (void*)my_objc_exception_throw,
+                              (void**)&orig_objc_exception_throw);
+            debugLog("Hooked objc_exception_throw via MSHookFunction");
+        } else {
+            debugLog("WARNING: objc_exception_throw not found via dlsym");
+        }
+    } else {
+        debugLog("WARNING: MSHookFunction not available - cannot hook objc_exception_throw");
+    }
+
     debugLog("=== Hooks complete ===");
+}
+
+// ============================================
+// Late hook installer - watches for lazily-loaded classes
+// Uses CFRunLoopObserver to check before each run loop iteration
+// ============================================
+
+static int lateHooksInstalled = 0;
+
+static void installLateHooks(void) {
+    if (lateHooksInstalled) return;
+
+    Class imaEnvClass = objc_getClass("IMAEnvironmentUtils");
+    Class imaLoaderClass = objc_getClass("IMAAdsLoader");
+    Class bitClass = objc_getClass("BITHockeyBaseManager");
+
+    if (!imaEnvClass && !imaLoaderClass && !bitClass) return;
+
+    lateHooksInstalled = 1;
+    debugLog("=== Installing late hooks ===");
+
+    if (imaEnvClass) {
+        Class metaClass = object_getClass(imaEnvClass);
+        Method m;
+        m = class_getInstanceMethod(metaClass, sel_registerName("verifyRuntimeVersion"));
+        if (m) { method_setImplementation(m, (IMP)hooked_verifyRuntimeVersion); debugLog("Late: hooked verifyRuntimeVersion"); }
+        m = class_getInstanceMethod(metaClass, sel_registerName("iOSVersion"));
+        if (m) { method_setImplementation(m, (IMP)hooked_iOSVersion); debugLog("Late: hooked iOSVersion"); }
+        m = class_getInstanceMethod(metaClass, sel_registerName("minimalRuntimeVersion"));
+        if (m) { method_setImplementation(m, (IMP)hooked_minimalRuntimeVersion); debugLog("Late: hooked minimalRuntimeVersion"); }
+    }
+
+    if (imaLoaderClass) {
+        Method m = class_getInstanceMethod(imaLoaderClass, sel_registerName("processVersionTooOldError"));
+        if (m) { method_setImplementation(m, (IMP)hooked_processVersionTooOldError); debugLog("Late: hooked processVersionTooOldError"); }
+    }
+
+    if (bitClass) {
+        Method m = class_getInstanceMethod(bitClass, sel_registerName("isPreiOS7Environment"));
+        if (m) { method_setImplementation(m, (IMP)hooked_isPreiOS7Environment); debugLog("Late: hooked isPreiOS7Environment"); }
+    }
+    debugLog("=== Late hooks complete ===");
+}
+
+// NSTimer callback for late hooks
+static void lateHookTimerFired(id self, SEL _cmd) {
+    installLateHooks();
+    if (lateHooksInstalled) {
+        // Invalidate the timer
+        ((void(*)(id,SEL))objc_msgSend)(self, sel_registerName("invalidate"));
+        debugLog("Late hook timer invalidated");
+    }
+}
+
+// Callback for objc class load notification
+static void classLoadedCallback(Class cls, void *context) {
+    const char *name = class_getName(cls);
+    if (name && (
+        strcmp(name, "IMAEnvironmentUtils") == 0 ||
+        strcmp(name, "IMAAdsLoader") == 0 ||
+        strcmp(name, "BITHockeyBaseManager") == 0)) {
+        debugLog("Detected late class load, installing hooks");
+        installLateHooks();
+    }
+}
+
+// dyld callback for when new images are loaded
+static void imageLoadedCallback(const struct mach_header *mh, intptr_t slide) {
+    // Try to install late hooks every time a new image is loaded
+    if (!lateHooksInstalled) {
+        installLateHooks();
+    }
 }
 
 NS_ROOT_CLASS @interface _iOS7StubsHooker { Class isa; } + (void)load; @end
@@ -115,10 +450,15 @@ NS_ROOT_CLASS @interface _iOS7StubsHooker { Class isa; } + (void)load; @end
 + (void)load { debugLog("+load"); installHooks(); }
 @end
 
-#define SAFE_STUB(name) \
+// ============================================
+// Stub base macro with correct instance sizes
+// Instance sizes from iOS 8.4.1 class dump trace
+// ============================================
+
+#define SAFE_STUB_SIZED(name, size) \
 NS_ROOT_CLASS @interface name { Class isa; } @end \
 @implementation name \
-+ (id)alloc { id obj = calloc(1, 64); if(obj) object_setClass(obj, self); return obj; } \
++ (id)alloc { id obj = calloc(1, size); if(obj) object_setClass(obj, self); return obj; } \
 + (id)allocWithZone:(void*)z { return [self alloc]; } \
 - (id)init { return self; } \
 - (id)retain { return self; } \
@@ -127,97 +467,413 @@ NS_ROOT_CLASS @interface name { Class isa; } @end \
 - (unsigned long)retainCount { return 1; } \
 - (BOOL)respondsToSelector:(SEL)sel { return class_respondsToSelector(object_getClass(self), sel); } \
 - (void)dealloc {} \
+- (id)description { \
+    Class NSString = objc_getClass("NSString"); \
+    SEL fmtSel = sel_registerName("stringWithFormat:"); \
+    id fmt = ((id(*)(Class,SEL,const char*))objc_msgSend)(NSString, sel_registerName("stringWithUTF8String:"), "<%s: %p>"); \
+    return ((id(*)(Class,SEL,id,id))objc_msgSend)(NSString, fmtSel, fmt, self); \
+} \
 @end
 
-SAFE_STUB(SKReceiptRefreshRequest)
-SAFE_STUB(SKPayment)
-SAFE_STUB(SKPaymentQueue)
-SAFE_STUB(SKProductsRequest)
-SAFE_STUB(SKStoreProductViewController)
-SAFE_STUB(NSURLSessionConfiguration)
-SAFE_STUB(NSURLSessionTask)
-SAFE_STUB(NSURLSessionDataTask)
-SAFE_STUB(NSURLSessionUploadTask)
-SAFE_STUB(NSURLSession)
-SAFE_STUB(UIUserNotificationSettings)
-SAFE_STUB(WKWebViewConfiguration)
-SAFE_STUB(WKWebView)
+// StoreKit classes
+SAFE_STUB_SIZED(SKReceiptRefreshRequest, 16)   // real: 12, pad to 16
+SAFE_STUB_SIZED(SKPayment, 8)
+SAFE_STUB_SIZED(SKPaymentQueue, 8)
+SAFE_STUB_SIZED(SKProductsRequest, 16)          // real: 12, pad to 16
+SAFE_STUB_SIZED(SKStoreProductViewController, 448) // real: 420, pad up
 
+// Foundation/NSURLSession classes
+SAFE_STUB_SIZED(NSURLSessionConfiguration, 192)
+SAFE_STUB_SIZED(NSURLSessionTask, 232)
+SAFE_STUB_SIZED(NSURLSessionDataTask, 232)
+SAFE_STUB_SIZED(NSURLSessionUploadTask, 232)
+SAFE_STUB_SIZED(NSURLSession, 36)
+
+// UIKit
+SAFE_STUB_SIZED(UIUserNotificationSettings, 16) // real: 12, pad to 16
+
+// WebKit
+SAFE_STUB_SIZED(WKWebViewConfiguration, 80)     // real: 76, pad to 80
+SAFE_STUB_SIZED(WKWebView, 448)                 // real: 444, pad to 448
+
+// ============================================
+// SKReceiptRefreshRequest methods
+// ============================================
 @implementation SKReceiptRefreshRequest (M)
 - (id)initWithReceiptProperties:(id)p { return self; }
 - (void)start {} - (void)cancel {}
 - (void)setDelegate:(id)d {} - (id)delegate { return nil; }
+- (id)receiptProperties { return nil; }
 @end
 
+// ============================================
+// SKPayment methods
+// ============================================
 @implementation SKPayment (M)
 + (id)paymentWithProduct:(id)p { return [[self alloc] init]; }
 + (id)paymentWithProductIdentifier:(id)i { return [[self alloc] init]; }
-- (id)productIdentifier { return nil; } - (long)quantity { return 1; }
+- (id)productIdentifier { return nil; }
+- (long)quantity { return 1; }
+- (id)applicationUsername { return nil; }
+- (id)requestData { return nil; }
 @end
 
+// ============================================
+// SKPaymentQueue methods
+// Real: instanceSize=8, returns singleton, canMakePayments=YES
+// ============================================
 static id _queue = nil;
 @implementation SKPaymentQueue (M)
-+ (id)defaultQueue { if(!_queue) _queue = [[self alloc] init]; return _queue; }
-+ (signed char)canMakePayments { return 0; }
-- (void)addPayment:(id)p {} - (void)restoreCompletedTransactions {}
++ (id)defaultQueue {
+    if (!_queue) _queue = [[self alloc] init];
+    return _queue;
+}
++ (signed char)canMakePayments { return 1; } // App checks this - return YES
+- (void)addPayment:(id)p {}
+- (void)restoreCompletedTransactions {}
+- (void)restoreCompletedTransactionsWithApplicationUsername:(id)u {}
 - (void)finishTransaction:(id)t {}
-- (void)addTransactionObserver:(id)o {} - (void)removeTransactionObserver:(id)o {}
+- (void)addTransactionObserver:(id)o {
+    debugLog("SKPaymentQueue: addTransactionObserver called");
+}
+- (void)removeTransactionObserver:(id)o {}
+- (id)transactions {
+    // Return empty NSArray
+    Class NSArray = objc_getClass("NSArray");
+    return ((id(*)(Class,SEL))objc_msgSend)(NSArray, sel_registerName("array"));
+}
 @end
 
+// ============================================
+// SKProductsRequest methods
+// Real: instanceSize=12 (superclass SKRequest)
+// App calls initWithProductIdentifiers: then start
+// ============================================
 @implementation SKProductsRequest (M)
-- (id)initWithProductIdentifiers:(id)ids { return self; }
-- (void)start {} - (void)cancel {}
+- (id)initWithProductIdentifiers:(id)ids {
+    debugLog("SKProductsRequest: initWithProductIdentifiers:");
+    return self;
+}
+- (void)start {
+    debugLog("SKProductsRequest: start (no-op on iOS 6)");
+    // On real iOS, this triggers delegate callback. We just no-op.
+}
+- (void)cancel {}
 - (void)setDelegate:(id)d {} - (id)delegate { return nil; }
 @end
 
+// ============================================
+// SKStoreProductViewController methods
+// ============================================
 @implementation SKStoreProductViewController (M)
-- (void)loadProductWithParameters:(id)p completionBlock:(void(^)(signed char, id))b {}
+- (void)loadProductWithParameters:(id)p completionBlock:(void(^)(signed char, id))b {
+    if (b) b(0, nil); // Report failure - store not available
+}
+- (void)setDelegate:(id)d {} - (id)delegate { return nil; }
 @end
 
+// ============================================
+// NSURLSessionConfiguration methods
+// Real: instanceSize=192
+// ============================================
 @implementation NSURLSessionConfiguration (M)
-+ (id)defaultSessionConfiguration { return [[self alloc] init]; }
++ (id)defaultSessionConfiguration {
+    debugLog("NSURLSessionConfiguration: defaultSessionConfiguration");
+    return [[self alloc] init];
+}
 + (id)ephemeralSessionConfiguration { return [[self alloc] init]; }
 + (id)backgroundSessionConfiguration:(id)i { return [[self alloc] init]; }
 + (id)backgroundSessionConfigurationWithIdentifier:(id)i { return [[self alloc] init]; }
 @end
 
+// ============================================
+// NSURLSessionTask methods
+// Real: instanceSize=232
+// ============================================
 @implementation NSURLSessionTask (M)
-- (void)resume {} - (void)suspend {} - (void)cancel {}
-@end
-@implementation NSURLSessionDataTask (M)
-- (void)resume {} - (void)suspend {} - (void)cancel {}
-@end
-@implementation NSURLSessionUploadTask (M)
-- (void)resume {} - (void)suspend {} - (void)cancel {}
+- (void)resume {
+    debugLog("NSURLSessionTask: resume (no-op)");
+}
+- (void)suspend {}
+- (void)cancel {}
+- (unsigned int)taskIdentifier { return 0; }
+- (id)originalRequest { return nil; }
+- (id)currentRequest { return nil; }
+- (id)response { return nil; }
+- (id)error { return nil; }
+- (int)state { return 3; } // NSURLSessionTaskStateCompleted
+- (long long)countOfBytesReceived { return 0; }
+- (long long)countOfBytesSent { return 0; }
+- (long long)countOfBytesExpectedToSend { return -1; }
+- (long long)countOfBytesExpectedToReceive { return -1; }
+- (id)taskDescription { return nil; }
+- (void)setTaskDescription:(id)d {}
 @end
 
+@implementation NSURLSessionDataTask (M)
+- (void)resume {
+    debugLog("NSURLSessionDataTask: resume (no-op)");
+}
+- (void)suspend {} - (void)cancel {}
+@end
+
+@implementation NSURLSessionUploadTask (M)
+- (void)resume {
+    debugLog("NSURLSessionUploadTask: resume (no-op)");
+}
+- (void)suspend {} - (void)cancel {}
+@end
+
+// ============================================
+// NSURLSession methods
+// Real: instanceSize=36
+// App calls: sharedSession, sessionWithConfiguration:,
+//            sessionWithConfiguration:delegate:delegateQueue:
+//            then creates data/upload tasks and calls resume
+// ============================================
 static id _session = nil;
 @implementation NSURLSession (M)
-+ (id)sharedSession { if(!_session) _session = [[self alloc] init]; return _session; }
-+ (id)sessionWithConfiguration:(id)c { return [[self alloc] init]; }
-+ (id)sessionWithConfiguration:(id)c delegate:(id)d delegateQueue:(id)q { return [[self alloc] init]; }
-- (id)dataTaskWithRequest:(id)r { return [[objc_getClass("NSURLSessionDataTask") alloc] init]; }
-- (id)dataTaskWithURL:(id)u { return [[objc_getClass("NSURLSessionDataTask") alloc] init]; }
-- (id)dataTaskWithRequest:(id)r completionHandler:(void(^)(id,id,id))h { return [self dataTaskWithRequest:r]; }
-- (id)dataTaskWithURL:(id)u completionHandler:(void(^)(id,id,id))h { return [self dataTaskWithURL:u]; }
-- (id)uploadTaskWithRequest:(id)r fromData:(id)d { return [[objc_getClass("NSURLSessionUploadTask") alloc] init]; }
-- (id)uploadTaskWithRequest:(id)r fromFile:(id)f { return [[objc_getClass("NSURLSessionUploadTask") alloc] init]; }
-- (id)uploadTaskWithRequest:(id)r fromData:(id)d completionHandler:(void(^)(id,id,id))h { return [self uploadTaskWithRequest:r fromData:d]; }
-- (id)uploadTaskWithRequest:(id)r fromFile:(id)f completionHandler:(void(^)(id,id,id))h { return [self uploadTaskWithRequest:r fromFile:f]; }
-- (void)invalidateAndCancel {} - (void)finishTasksAndInvalidate {}
++ (id)sharedSession {
+    if (!_session) _session = [[self alloc] init];
+    return _session;
+}
++ (id)sessionWithConfiguration:(id)c {
+    return [[self alloc] init];
+}
++ (id)sessionWithConfiguration:(id)c delegate:(id)d delegateQueue:(id)q {
+    return [[self alloc] init];
+}
+- (id)configuration {
+    return ((id(*)(Class,SEL))objc_msgSend)(
+        objc_getClass("NSURLSessionConfiguration"),
+        sel_registerName("defaultSessionConfiguration"));
+}
+- (id)dataTaskWithRequest:(id)r {
+    return [[objc_getClass("NSURLSessionDataTask") alloc] init];
+}
+- (id)dataTaskWithURL:(id)u {
+    return [[objc_getClass("NSURLSessionDataTask") alloc] init];
+}
+- (id)dataTaskWithRequest:(id)r completionHandler:(void(^)(id,id,id))h {
+    id task = [self dataTaskWithRequest:r];
+    // Call handler with nil data, nil response, nil error
+    // Do it asynchronously to avoid blocking
+    if (h) {
+        debugLog("NSURLSession: dataTaskWithRequest:completionHandler: - calling handler with nil");
+        h(nil, nil, nil);
+    }
+    return task;
+}
+- (id)dataTaskWithURL:(id)u completionHandler:(void(^)(id,id,id))h {
+    id task = [self dataTaskWithURL:u];
+    if (h) h(nil, nil, nil);
+    return task;
+}
+- (id)uploadTaskWithRequest:(id)r fromData:(id)d {
+    return [[objc_getClass("NSURLSessionUploadTask") alloc] init];
+}
+- (id)uploadTaskWithRequest:(id)r fromFile:(id)f {
+    return [[objc_getClass("NSURLSessionUploadTask") alloc] init];
+}
+- (id)uploadTaskWithRequest:(id)r fromData:(id)d completionHandler:(void(^)(id,id,id))h {
+    id task = [self uploadTaskWithRequest:r fromData:d];
+    if (h) h(nil, nil, nil);
+    return task;
+}
+- (id)uploadTaskWithRequest:(id)r fromFile:(id)f completionHandler:(void(^)(id,id,id))h {
+    id task = [self uploadTaskWithRequest:r fromFile:f];
+    if (h) h(nil, nil, nil);
+    return task;
+}
+- (void)invalidateAndCancel {}
+- (void)finishTasksAndInvalidate {}
+- (id)delegate { return nil; }
+- (id)delegateQueue { return nil; }
 @end
 
+// ============================================
+// UIUserNotificationSettings methods
+// ============================================
 @implementation UIUserNotificationSettings (M)
-+ (id)settingsForTypes:(unsigned long)types categories:(id)cats { return [[self alloc] init]; }
++ (id)settingsForTypes:(unsigned long)types categories:(id)cats {
+    return [[self alloc] init];
+}
+- (unsigned long)types { return 0; }
+- (id)categories { return nil; }
 @end
 
-@implementation WKWebViewConfiguration (M) @end
+// ============================================
+// WKWebViewConfiguration methods
+// ============================================
+@implementation WKWebViewConfiguration (M)
+- (id)preferences { return nil; }
+- (void)setPreferences:(id)p {}
+- (id)userContentController { return nil; }
+- (void)setUserContentController:(id)c {}
+- (id)processPool { return nil; }
+- (void)setProcessPool:(id)p {}
+@end
 
+// ============================================
+// WKWebView methods
+// ============================================
 @implementation WKWebView (M)
 - (id)initWithFrame:(struct{float x,y,w,h;})frame configuration:(id)config { return self; }
+- (id)loadRequest:(id)req { return nil; }
+- (id)loadHTMLString:(id)str baseURL:(id)url { return nil; }
+- (id)title { return nil; }
+- (id)URL { return nil; }
+- (signed char)isLoading { return 0; }
+- (signed char)canGoBack { return 0; }
+- (signed char)canGoForward { return 0; }
+- (void)stopLoading {}
+- (void)setNavigationDelegate:(id)d {}
+- (void)setUIDelegate:(id)d {}
 @end
 
+// ============================================
+// Missing math functions (added in later iOS versions)
+// __sincosf_stret and __sincos_stret compute sin+cos simultaneously
+// These are compiler-generated calls that don't exist in iOS 6 libSystem
+// ============================================
+
+#include <math.h>
+
+struct __sincosf_stret_result { float __sinval; float __cosval; };
+struct __sincos_stret_result { double __sinval; double __cosval; };
+
+__attribute__((visibility("default")))
+struct __sincosf_stret_result __sincosf_stret(float x) {
+    struct __sincosf_stret_result r;
+    r.__sinval = sinf(x);
+    r.__cosval = cosf(x);
+    return r;
+}
+
+__attribute__((visibility("default")))
+struct __sincos_stret_result __sincos_stret(double x) {
+    struct __sincos_stret_result r;
+    r.__sinval = sin(x);
+    r.__cosval = cos(x);
+    return r;
+}
+
+// ============================================
+// Exported symbols
+// ============================================
 const char *SKErrorDomain = "SKErrorDomain";
 const char *SKStoreProductParameterITunesItemIdentifier = "SKStoreProductParameterITunesItemIdentifier";
 
-__attribute__((constructor(1))) static void earlyInit(void) { debugLog("constructor"); installHooks(); }
+// ============================================
+// Mini-fishhook: Rebind lazy symbol pointers
+// Patches the __DATA,__la_symbol_ptr section to redirect missing symbols
+// ============================================
+#include <mach-o/nlist.h>
+
+static void rebindSymbolsInImage(const struct mach_header *header, intptr_t slide) {
+    // Only patch the main binary (filetype MH_EXECUTE = 2)
+    if (header->filetype != 2) return;
+
+    debugLog("fishhook: scanning main binary");
+
+    // Walk load commands to find: SYMTAB, DYSYMTAB, __LINKEDIT, __DATA
+    const struct load_command *cmd = (const struct load_command *)((const uint8_t *)header + sizeof(struct mach_header));
+    const struct symtab_command *symtab_cmd = NULL;
+    const struct dysymtab_command *dysymtab_cmd = NULL;
+    const struct segment_command *linkedit_seg = NULL;
+    const struct segment_command *data_seg = NULL;
+
+    for (uint32_t i = 0; i < header->ncmds; i++) {
+        if (cmd->cmd == LC_SYMTAB) {
+            symtab_cmd = (const struct symtab_command *)cmd;
+        } else if (cmd->cmd == LC_DYSYMTAB) {
+            dysymtab_cmd = (const struct dysymtab_command *)cmd;
+        } else if (cmd->cmd == LC_SEGMENT) {
+            const struct segment_command *seg = (const struct segment_command *)cmd;
+            if (strcmp(seg->segname, "__DATA") == 0) {
+                data_seg = seg;
+            } else if (strcmp(seg->segname, "__LINKEDIT") == 0) {
+                linkedit_seg = seg;
+            }
+        }
+        cmd = (const struct load_command *)((const uint8_t *)cmd + cmd->cmdsize);
+    }
+
+    if (!symtab_cmd || !dysymtab_cmd || !data_seg || !linkedit_seg) {
+        debugLog("fishhook: missing required load commands");
+        return;
+    }
+
+    // Calculate linkedit base for in-memory access
+    // File offsets in SYMTAB/DYSYMTAB are relative to the file start
+    // In memory, __LINKEDIT is mapped at (slide + vmaddr)
+    // So: linkedit_base = slide + linkedit_vmaddr - linkedit_fileoff
+    uintptr_t linkedit_base = (uintptr_t)slide + linkedit_seg->vmaddr - linkedit_seg->fileoff;
+
+    const struct nlist *symtab = (const struct nlist *)(linkedit_base + symtab_cmd->symoff);
+    const char *strtab = (const char *)(linkedit_base + symtab_cmd->stroff);
+    const uint32_t *indirect_symtab = (const uint32_t *)(linkedit_base + dysymtab_cmd->indirectsymoff);
+
+    int rebound = 0;
+
+    // Walk sections in __DATA segment
+    const struct section *sections = (const struct section *)((const uint8_t *)data_seg + sizeof(struct segment_command));
+    for (uint32_t i = 0; i < data_seg->nsects; i++) {
+        const struct section *sect = &sections[i];
+        uint32_t type = sect->flags & SECTION_TYPE;
+
+        // Only patch lazy and non-lazy symbol pointer sections
+        if (type != S_LAZY_SYMBOL_POINTERS && type != S_NON_LAZY_SYMBOL_POINTERS)
+            continue;
+
+        uint32_t npointers = sect->size / sizeof(void *);
+        void **pointers = (void **)(sect->addr + slide);
+        uint32_t indirect_offset = sect->reserved1;
+
+        for (uint32_t j = 0; j < npointers; j++) {
+            uint32_t symtab_index = indirect_symtab[indirect_offset + j];
+            if (symtab_index == 0x80000000 || // INDIRECT_SYMBOL_ABS
+                symtab_index == 0x40000000)   // INDIRECT_SYMBOL_LOCAL
+                continue;
+            if (symtab_index >= symtab_cmd->nsyms) continue; // bounds check
+
+            uint32_t stroff = symtab[symtab_index].n_un.n_strx;
+            if (stroff >= symtab_cmd->strsize) continue; // bounds check
+            const char *sym_name = strtab + stroff;
+
+            if (strcmp(sym_name, "___sincosf_stret") == 0) {
+                char buf[128];
+                snprintf(buf, sizeof(buf), "fishhook: rebinding ___sincosf_stret at %p -> %p",
+                        (void*)&pointers[j], (void*)__sincosf_stret);
+                debugLog(buf);
+                pointers[j] = (void *)__sincosf_stret;
+                rebound++;
+            } else if (strcmp(sym_name, "___sincos_stret") == 0) {
+                debugLog("fishhook: rebinding ___sincos_stret");
+                pointers[j] = (void *)__sincos_stret;
+                rebound++;
+            }
+        }
+    }
+
+    char buf[64];
+    snprintf(buf, sizeof(buf), "fishhook: rebound %d symbols", rebound);
+    debugLog(buf);
+}
+
+__attribute__((constructor(1))) static void earlyInit(void) {
+    debugLog("constructor");
+    installHooks();
+
+    // Rebind missing math symbols in main binary BEFORE they're lazily resolved
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        const struct mach_header *mh = _dyld_get_image_header(i);
+        intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+        rebindSymbolsInImage(mh, slide);
+    }
+
+    // Register dyld callback for late-loading images (IMA SDK, etc.)
+    _dyld_register_func_for_add_image(imageLoadedCallback);
+    debugLog("Registered dyld image callback");
+}
