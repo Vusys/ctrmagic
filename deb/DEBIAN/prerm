@@ -1,7 +1,15 @@
-#!/bin/bash
+#!/bin/sh
 # Restore original binary from backup on package removal
 
-BINARY=$(ls /var/mobile/Applications/*/ctrm.premium.app/ctrm.premium 2>/dev/null | head -1)
+BINARY=""
+for name in ctrm.premium ctrm.release ctrm; do
+    for f in /var/mobile/Applications/*/${name}.app/${name}; do
+        if [ -f "$f" ]; then
+            BINARY="$f"
+            break 2
+        fi
+    done
+done
 
 if [ -n "$BINARY" ] && [ -f "${BINARY}.bak" ]; then
     echo "Restoring original binary from backup..."

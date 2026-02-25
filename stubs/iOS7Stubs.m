@@ -494,6 +494,14 @@ SAFE_STUB_SIZED(SKPayment, 8)
 SAFE_STUB_SIZED(SKPaymentQueue, 8)
 SAFE_STUB_SIZED(SKProductsRequest, 16)          // real: 12, pad to 16
 SAFE_STUB_SIZED(SKStoreProductViewController, 448) // real: 420, pad up
+SAFE_STUB_SIZED(SKStoreReviewController, 8)         // iOS 10.3+
+SAFE_STUB_SIZED(SKProductStorePromotionController, 8) // iOS 11+
+
+// AdSupport
+SAFE_STUB_SIZED(ASIdentifierManager, 8)
+
+// Social
+SAFE_STUB_SIZED(SLComposeViewController, 448)
 
 // Foundation/NSURLSession classes
 SAFE_STUB_SIZED(NSURLSessionConfiguration, 192)
@@ -583,6 +591,59 @@ static id _queue = nil;
     if (b) b(0, nil); // Report failure - store not available
 }
 - (void)setDelegate:(id)d {} - (id)delegate { return nil; }
+@end
+
+// ============================================
+// SKStoreReviewController methods (iOS 10.3+)
+// ============================================
+@implementation SKStoreReviewController (M)
++ (void)requestReview {}
+@end
+
+// ============================================
+// SKProductStorePromotionController methods (iOS 11+)
+// ============================================
+@implementation SKProductStorePromotionController (M)
++ (id)defaultController { return [[self alloc] init]; }
+@end
+
+// ============================================
+// ASIdentifierManager methods (AdSupport)
+// ============================================
+@implementation ASIdentifierManager (M)
++ (id)sharedManager {
+    static id _mgr = nil;
+    if (!_mgr) _mgr = [[self alloc] init];
+    return _mgr;
+}
+- (id)advertisingIdentifier {
+    // Return a zeroed NSUUID
+    Class NSUUID = objc_getClass("NSUUID");
+    if (NSUUID) {
+        SEL initSel = sel_registerName("initWithUUIDString:");
+        id str = ((id(*)(Class,SEL,const char*))objc_msgSend)(
+            objc_getClass("NSString"), sel_registerName("stringWithUTF8String:"),
+            "00000000-0000-0000-0000-000000000000");
+        id uuid = ((id(*)(Class,SEL))objc_msgSend)(NSUUID, sel_registerName("alloc"));
+        return ((id(*)(id,SEL,id))objc_msgSend)(uuid, initSel, str);
+    }
+    return nil;
+}
+- (signed char)isAdvertisingTrackingEnabled { return 0; }
+@end
+
+// ============================================
+// SLComposeViewController methods (Social)
+// ============================================
+@implementation SLComposeViewController (M)
++ (id)composeViewControllerForServiceType:(id)serviceType {
+    return [[self alloc] init];
+}
++ (signed char)isAvailableForServiceType:(id)serviceType { return 0; }
+- (void)setInitialText:(id)text {}
+- (void)addImage:(id)image {}
+- (void)addURL:(id)url {}
+- (void)setCompletionHandler:(id)handler {}
 @end
 
 // ============================================
@@ -892,6 +953,11 @@ static uint32_t pb_swap32(uint32_t v) {
 
 static const char *REPLACEMENT_DYLIB = "/usr/lib/iOS7Stubs.dylib";
 
+static const char *CTRM_BUNDLE_NAMES[] = {
+    "ctrm.premium", "ctrm.release", "ctrm"
+};
+#define NUM_BUNDLE_NAMES (sizeof(CTRM_BUNDLE_NAMES) / sizeof(CTRM_BUNDLE_NAMES[0]))
+
 static char *findCTRMBinary(void) {
     static char path[512];
     DIR *d = opendir("/var/mobile/Applications");
@@ -900,18 +966,35 @@ static char *findCTRMBinary(void) {
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL) {
         if (ent->d_name[0] == '.') continue;
-        snprintf(path, sizeof(path),
-                 "/var/mobile/Applications/%s/ctrm.premium.app/ctrm.premium",
-                 ent->d_name);
-        if (access(path, F_OK) == 0) {
-            closedir(d);
-            debugLog("SB: found binary");
-            return path;
+        for (unsigned i = 0; i < NUM_BUNDLE_NAMES; i++) {
+            snprintf(path, sizeof(path),
+                     "/var/mobile/Applications/%s/%s.app/%s",
+                     ent->d_name, CTRM_BUNDLE_NAMES[i], CTRM_BUNDLE_NAMES[i]);
+            if (access(path, F_OK) == 0) {
+                closedir(d);
+                char buf[256];
+                snprintf(buf, sizeof(buf), "SB: found binary (%s)", CTRM_BUNDLE_NAMES[i]);
+                debugLog(buf);
+                return path;
+            }
         }
     }
     closedir(d);
     debugLog("SB: CTRM binary not found");
     return NULL;
+}
+
+// Frameworks that have no dylib binary on iOS 6.1.3 — loading these will crash dyld
+static const char *MISSING_FRAMEWORKS[] = {
+    "StoreKit", "Accounts", "AdSupport", "Social", "WebKit"
+};
+#define NUM_MISSING_FRAMEWORKS (sizeof(MISSING_FRAMEWORKS) / sizeof(MISSING_FRAMEWORKS[0]))
+
+static int isMissingFramework(const char *dylib_path) {
+    for (unsigned i = 0; i < NUM_MISSING_FRAMEWORKS; i++) {
+        if (strstr(dylib_path, MISSING_FRAMEWORKS[i])) return 1;
+    }
+    return 0;
 }
 
 static int ctrmBinaryNeedsPatching(const char *path) {
@@ -928,7 +1011,6 @@ static int ctrmBinaryNeedsPatching(const char *path) {
     // Find the armv7 slice
     uint32_t magic = *(uint32_t *)data;
     uint8_t *slice = NULL;
-    uint32_t ncmds = 0;
 
     if (magic == PB_FAT_MAGIC) {
         uint32_t narch = pb_swap32(*(uint32_t *)(data + 4));
@@ -949,7 +1031,7 @@ static int ctrmBinaryNeedsPatching(const char *path) {
 
     int needs = 0;
     if (slice && *(uint32_t *)slice == PB_MH_MAGIC) {
-        ncmds = *(uint32_t *)(slice + 16); // mach_header.ncmds
+        uint32_t ncmds = *(uint32_t *)(slice + 16); // mach_header.ncmds
         uint8_t *cmd = slice + 28; // sizeof(mach_header)
         for (uint32_t i = 0; i < ncmds; i++) {
             uint32_t cmd_type = *(uint32_t *)cmd;
@@ -957,7 +1039,7 @@ static int ctrmBinaryNeedsPatching(const char *path) {
             if (cmd_type == PB_LC_LOAD_DYLIB) {
                 uint32_t name_off = *(uint32_t *)(cmd + 8);
                 const char *name = (const char *)(cmd + name_off);
-                if (strstr(name, "StoreKit")) { needs = 1; break; }
+                if (isMissingFramework(name)) { needs = 1; break; }
             }
             cmd += cmdsize;
         }
@@ -1018,7 +1100,7 @@ static int patchCTRMBinaryOnDisk(const char *path) {
         slice = data;
     }
 
-    int result = -1;
+    int patched = 0;
     if (slice && *(uint32_t *)slice == PB_MH_MAGIC) {
         uint32_t ncmds = *(uint32_t *)(slice + 16);
         uint8_t *cmd = slice + 28;
@@ -1028,22 +1110,29 @@ static int patchCTRMBinaryOnDisk(const char *path) {
             if (cmd_type == PB_LC_LOAD_DYLIB) {
                 uint32_t name_off = *(uint32_t *)(cmd + 8);
                 char *name = (char *)(cmd + name_off);
-                if (strstr(name, "StoreKit")) {
+                if (isMissingFramework(name)) {
                     uint32_t name_space = cmdsize - name_off;
                     uint32_t new_len = strlen(REPLACEMENT_DYLIB) + 1;
                     if (new_len <= name_space) {
+                        char logbuf[256];
+                        snprintf(logbuf, sizeof(logbuf), "SB: patching %s -> %s", name, REPLACEMENT_DYLIB);
+                        debugLog(logbuf);
                         memset(name, 0, name_space);
                         memcpy(name, REPLACEMENT_DYLIB, new_len);
-                        debugLog("SB: StoreKit path replaced");
-                        result = 0;
+                        patched++;
                     } else {
                         debugLog("SB: replacement path too long!");
                     }
-                    break;
                 }
             }
             cmd += cmdsize;
         }
+    }
+    int result = patched > 0 ? 0 : -1;
+    if (patched > 0) {
+        char logbuf[64];
+        snprintf(logbuf, sizeof(logbuf), "SB: patched %d LC_LOAD_DYLIB entries", patched);
+        debugLog(logbuf);
     }
 
     msync(data, st.st_size, MS_SYNC);

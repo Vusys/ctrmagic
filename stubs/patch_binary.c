@@ -1,11 +1,11 @@
 /*
  * patch_binary.c - Patch Cut the Rope: Magic binary for iOS 6 compatibility
  *
- * Replaces the StoreKit LC_LOAD_DYLIB path with /usr/lib/iOS7Stubs.dylib
- * so that dyld loads our stub library instead of the real StoreKit framework
- * (which lacks the iOS 7+ symbols the app needs).
+ * Replaces LC_LOAD_DYLIB paths for frameworks missing on iOS 6 (StoreKit,
+ * Accounts, AdSupport, Social, WebKit) with /usr/lib/iOS7Stubs.dylib so that
+ * dyld loads our stub library instead of crashing.
  *
- * Usage: patch_binary <path-to-ctrm.premium>
+ * Usage: patch_binary <path-to-ctrm-binary>
  *
  * Compile on-device:
  *   clang -arch armv7 -o patch_binary patch_binary.c
@@ -77,8 +77,21 @@ static uint32_t swap32(uint32_t v) {
            ((v & 0xFF000000) >> 24);
 }
 
-static int patch_storekit_in_slice(uint8_t *base, uint32_t slice_offset, uint32_t slice_size,
-                                    const char *replacement) {
+/* Frameworks that have no dylib binary on iOS 6.1.3 */
+static const char *missing_frameworks[] = {
+    "StoreKit", "Accounts", "AdSupport", "Social", "WebKit"
+};
+#define NUM_MISSING (sizeof(missing_frameworks) / sizeof(missing_frameworks[0]))
+
+static int is_missing_framework(const char *path) {
+    for (unsigned i = 0; i < NUM_MISSING; i++) {
+        if (strstr(path, missing_frameworks[i])) return 1;
+    }
+    return 0;
+}
+
+static int patch_missing_dylibs_in_slice(uint8_t *base, uint32_t slice_offset, uint32_t slice_size,
+                                          const char *replacement) {
     struct mach_header *mh = (struct mach_header *)(base + slice_offset);
 
     if (mh->magic != MH_MAGIC) {
@@ -89,7 +102,7 @@ static int patch_storekit_in_slice(uint8_t *base, uint32_t slice_offset, uint32_
     printf("  Mach-O: %u load commands, %u bytes\n", mh->ncmds, mh->sizeofcmds);
 
     uint8_t *cmd_ptr = (uint8_t *)(mh + 1);
-    int found = 0;
+    int patched = 0;
 
     for (uint32_t i = 0; i < mh->ncmds; i++) {
         struct load_command *lc = (struct load_command *)cmd_ptr;
@@ -98,7 +111,7 @@ static int patch_storekit_in_slice(uint8_t *base, uint32_t slice_offset, uint32_
             struct dylib_command *dc = (struct dylib_command *)cmd_ptr;
             char *name = (char *)cmd_ptr + dc->dylib.name_offset;
 
-            if (strstr(name, "StoreKit")) {
+            if (is_missing_framework(name)) {
                 printf("  Found: %s\n", name);
 
                 /* Calculate available space for the new path */
@@ -116,25 +129,25 @@ static int patch_storekit_in_slice(uint8_t *base, uint32_t slice_offset, uint32_
                 memcpy(name, replacement, new_len);
 
                 printf("  Patched -> %s\n", replacement);
-                found = 1;
-                break;
+                patched++;
             }
         }
 
         cmd_ptr += lc->cmdsize;
     }
 
-    if (!found) {
-        fprintf(stderr, "Error: StoreKit LC_LOAD_DYLIB not found\n");
+    if (!patched) {
+        fprintf(stderr, "Error: No missing-framework LC_LOAD_DYLIB entries found\n");
         return -1;
     }
 
+    printf("  Patched %d LC_LOAD_DYLIB entries\n", patched);
     return 0;
 }
 
 int main(int argc, char *argv[]) {
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s <path-to-ctrm.premium> [replacement-path]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <path-to-ctrm-binary> [replacement-path]\n", argv[0]);
         fprintf(stderr, "  replacement-path defaults to /usr/lib/iOS7Stubs.dylib\n");
         return 1;
     }
@@ -187,7 +200,7 @@ int main(int argc, char *argv[]) {
 
             if (cputype == CPU_TYPE_ARM && (cpusubtype & 0xFF) == CPU_SUBTYPE_ARM_V7) {
                 printf("  -> armv7 slice found\n");
-                result = patch_storekit_in_slice(data, offset, size, replacement);
+                result = patch_missing_dylibs_in_slice(data, offset, size, replacement);
                 break;
             }
         }
@@ -198,7 +211,7 @@ int main(int argc, char *argv[]) {
     } else if (magic == MH_MAGIC) {
         /* Thin Mach-O */
         printf("Thin Mach-O binary\n");
-        result = patch_storekit_in_slice(data, 0, st.st_size, replacement);
+        result = patch_missing_dylibs_in_slice(data, 0, st.st_size, replacement);
     } else {
         fprintf(stderr, "Error: Unknown file format (magic: 0x%08x)\n", magic);
     }
