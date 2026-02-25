@@ -66,9 +66,20 @@ Exception Codes: KERN_INVALID_ADDRESS at 0x00000038
 
 Crash is in Foundation string operations when app tries to use a nil object returned from stub classes. This is a different crash location (+2405656) than the original IMA SDK exception (+3497222).
 
-## Files
+## Repository Structure
 
-### On Device (192.168.1.147)
+```
+magic/
+├── README.md
+├── stubs/
+│   └── iOS7Stubs.m          # Stub dylib source (deployed to iOS 6 device)
+└── tweaks/
+    ├── CTRMLogger.m          # API tracing tweak (for iOS 8 device)
+    ├── CTRMLogger.plist      # MobileSubstrate filter
+    └── deploy-logger.sh      # Build & deploy script
+```
+
+## Files on iOS 6 Device (192.168.1.147)
 
 | Path | Description |
 |------|-------------|
@@ -77,14 +88,6 @@ Crash is in Foundation string operations when app tries to use a nil object retu
 | `/Library/MobileSubstrate/DynamicLibraries/iOS7Stubs.plist` | Filter for com.zeptolab.ctrm |
 | `/var/mobile/Applications/99F06FAF-.../ctrm.premium.app/` | Installed app |
 | `/tmp/ios7stubs_debug.log` | Debug output from hooks |
-
-### Source Files (Local)
-
-| File | Description |
-|------|-------------|
-| `/tmp/iOS7Stubs_v7.m` | Latest stub source with all hooks |
-| `/tmp/ctrm_original.bin` | Original unmodified binary |
-| `/tmp/ctrm_storekit_replaced.bin` | Binary with patched load commands |
 
 ## Stub Implementation
 
@@ -146,18 +149,55 @@ constructor
 >>> systemVersion - returning 7.1.2 <<<
 ```
 
+## CTRMLogger (iOS 8 Tracing Tweak)
+
+A MobileSubstrate tweak for a **jailbroken iOS 8.4.1** device that traces all iOS 7+ API calls the app makes. This data tells us exactly which stub methods need real implementations.
+
+### What It Captures
+
+1. **Class metadata** - Instance sizes, method lists, ivar layouts for all stubbed classes
+2. **NSURLSession** - Every session creation, data task, upload task, resume/cancel
+3. **StoreKit** - Payment queue operations, product requests, observers
+4. **WKWebView** - Creation and configuration
+5. **IMA SDK** - Version checks, ads loader initialization
+6. **HockeyApp** - iOS version detection calls
+
+### Deploy
+
+```bash
+# To iOS 8.4.1 device:
+./tweaks/deploy-logger.sh <device-ip> [password]
+
+# Launch app, play for a bit, then pull the log:
+scp mobile@<device-ip>:/var/mobile/Documents/ctrm_api_trace.log .
+```
+
+### Output
+
+The log file (`ctrm_api_trace.log`) contains:
+- Full class dumps (instance sizes, methods, ivars) for every class we need to stub
+- Every traced API call with arguments and return values
+- URLs from network requests
+
 ## Next Steps
 
-1. **Identify failing stub** - Determine which stub method is returning nil inappropriately at crash offset +2405656
-2. **Implement NSURLSession properly** - The app likely needs functional network session objects
-3. **Add more method stubs** - Implement methods that return valid mock objects instead of nil
-4. **Consider binary patching** - May need to NOP out specific version checks in app code
+1. **Deploy CTRMLogger on iOS 8.4.1** - Capture real API usage data
+2. **Analyze trace log** - Determine which methods need real implementations
+3. **Fix stubs based on trace data** - Match instance sizes, implement called methods
+4. **Fix crash at +2405656** - Likely a stub returning nil where a real object is needed
 
 ## Environment
 
-- **Device:** iPad (iOS 6.1.3, jailbroken)
+### iOS 6.1.3 (Target)
+- **Device:** iPad, jailbroken
 - **IP:** 192.168.1.147
 - **Credentials:** mobile/alpine, root/alpine
 - **Installed:** MobileSubstrate, AppSync, ldid
-- **App:** Cut the Rope: Magic 1.0.0 (com.zeptolab.ctrm)
+
+### iOS 8.4.1 (Reference, Pending)
+- Needed for running CTRMLogger to capture real API behavior
+
+### App
+- **Name:** Cut the Rope: Magic 1.0.0
+- **Bundle ID:** com.zeptolab.ctrm
 - **SDK:** iPhoneOS6.1.sdk at `/home/bryan/theos/sdks/`
