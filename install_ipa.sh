@@ -14,7 +14,7 @@ if ! command -v sshpass &> /dev/null; then
     exit 1
 fi
 
-echo "=== Kingdom Rush Origins HD IPA Installer ==="
+echo "=== Cut The Rope: Magic IPA Installer ==="
 echo ""
 
 # Check if IPA exists

@@ -1,8 +1,8 @@
-Package: com.local.ctrm-compat
+Package: com.vusys.ctrm-compat
 Name: CTRM iOS 6 Compatibility
-Version: 1.1.0
+Version: 1.2.0
 Architecture: iphoneos-arm
 Description: Run Cut the Rope: Magic on iOS 6.1.3
-Maintainer: Bryan
+Maintainer: Vusys
 Section: Tweaks
 Depends: mobilesubstrate, ldid

@@ -47,7 +47,7 @@ ipainstaller /path/to/ctrm.ipa
 - Launch Cut the Rope: Magic from SpringBoard
 - First launch: SpringBoard hook patches the binary automatically
 - Debug log: `/tmp/ios7stubs_debug.log`
-- Uninstall: `dpkg -r com.local.ctrm-compat` (restores original binary from backup)
+- Uninstall: `dpkg -r com.vusys.ctrm-compat` (restores original binary from backup)
 
 ## How It Works
 
