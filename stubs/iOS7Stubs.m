@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Vusys
+//
 // iOS7Stubs - v10: Multi-version support, SDK neutralization, IMA/BCOV hooks
 //
 // iOS 6 compatibility shim for Cut the Rope: Magic (CTRM).

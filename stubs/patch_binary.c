@@ -1,4 +1,7 @@
 /*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Vusys
+ *
  * patch_binary.c - Standalone Mach-O binary patcher for Cut the Rope: Magic (CTRM)
  *
  * PURPOSE:
