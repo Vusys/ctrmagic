@@ -79,11 +79,13 @@ static uint32_t swap32(uint32_t v) {
 }
 
 /* Frameworks to redirect through iOS7Stubs.dylib:
- * - Absent on iOS 6: StoreKit, Accounts, AdSupport, Social, WebKit
+ * - Absent on iOS 6: StoreKit (not loadable), WebKit (added iOS 8)
  * - Present but missing iOS 7+ symbols: UIKit, CoreTelephony
- *   (our dylib re-exports these so existing symbols still resolve) */
+ *   (our dylib re-exports these so existing symbols still resolve)
+ * NOTE: Accounts, AdSupport, Social are in the iOS 6 dyld shared cache
+ *       and must NOT be redirected (breaks ordinal binding). */
 static const char *redirect_frameworks[] = {
-    "StoreKit", "Accounts", "AdSupport", "Social", "WebKit",
+    "StoreKit", "WebKit",
     "UIKit", "CoreTelephony"
 };
 #define NUM_REDIRECT (sizeof(redirect_frameworks) / sizeof(redirect_frameworks[0]))

@@ -2,28 +2,35 @@
 
 Run **Cut the Rope: Magic** (iOS 7+ app) on a jailbroken **iOS 6.1.3** iPad.
 
+## Compatibility
+
+| Version | Binary | Arch | Launch | Gameplay | Notes |
+|---------|--------|------|--------|----------|-------|
+| 1.0.0 | `ctrm.premium` | FAT (armv7) | Yes | Yes | Full iPad version, fully playable |
+| 1.1.0 | `ctrm.release` | FAT (armv7) | Yes | Untested | |
+| 1.1.1 – 1.4.1 | `ctrm.release` | armv7 thin | Yes | Untested | iPhone-only UI (UIDeviceFamily=[1]) |
+| 1.4.2 | `ctrm.release` | armv7 thin | Yes | **Freezes** | Universal UI; freezes entering first level |
+| 1.5.0 – 1.6.0 | `ctrm.release` | armv7 thin | Untested | Untested | Adds AdSupport/Social/WebKit links |
+| 1.7.0 – 1.8.1 | `ctrm` | armv7 thin | Untested | Untested | |
+| 1.9.0+ | `ctrm` | **arm64 only** | No | No | Not patchable (no armv7 slice) |
+
+### Known Issues
+
+- **v1.4.2 level freeze:** The app launches and menus work, but entering any level causes a freeze. Investigation shows it's not IMA ads, not WKWebView, and not MPMoviePlayer — likely something deeper in the game engine's level-loading code path. The main thread stays responsive (run loop running) but the level never loads.
+- **v1.1.1–1.4.1** have `UIDeviceFamily=[1]` (iPhone only), so they render at iPhone resolution on iPad.
+
 ## Quick Install (deb package)
 
 ```bash
 # On your computer — build the package
 cd deb
-make build-on-device   # compiles on the iPad via SSH
-make deploy            # builds .deb, copies to device, installs
+make build-on-device DEVICE=<ip> DEVICE_PASS=alpine
+make deploy DEVICE=<ip> DEVICE_PASS=alpine
 
-# On the device — install the app
-ipainstaller /tmp/magic.ipa
+# On the device — install the IPA
+ipainstaller /path/to/ctrm.ipa
 
 # Tap the app icon — the binary is patched automatically on first launch
-```
-
-Or manually:
-
-```bash
-scp tweak.deb magic.ipa root@<device-ip>:/tmp/
-ssh root@<device-ip>
-dpkg -i /tmp/tweak.deb
-ipainstaller /tmp/magic.ipa
-# Tap the app icon
 ```
 
 ### Prerequisites
@@ -42,45 +49,48 @@ ipainstaller /tmp/magic.ipa
 
 ## How It Works
 
-The app crashes on iOS 6 because dyld can't resolve iOS 7+ symbols at load time:
-
-```
-Symbol not found: _OBJC_CLASS_$_SKReceiptRefreshRequest
-Expected in: /System/Library/Frameworks/StoreKit.framework/StoreKit
-```
-
-Three components fix this:
+The app requires iOS 7+ and links against frameworks whose dylibs are missing or incomplete on iOS 6. Three components fix this:
 
 ### 1. Patch-on-Launch (SpringBoard hook)
 
 The tweak loads into SpringBoard via MobileSubstrate. When the user taps the CTRM icon, the hook:
-1. Finds the app binary in `/var/mobile/Applications/`
-2. Checks if the `LC_LOAD_DYLIB` still references StoreKit
-3. If so: backs up the binary, rewrites the StoreKit path to `/usr/lib/iOS7Stubs.dylib`, re-signs with `ldid`
+1. Finds the app binary in `/var/mobile/Applications/` (supports `ctrm.premium`, `ctrm.release`, `ctrm`)
+2. Checks if any `LC_LOAD_DYLIB` entries reference frameworks that need redirection
+3. If so: backs up the binary, rewrites the paths to `/usr/lib/iOS7Stubs.dylib`, re-signs with `ldid`
 4. Lets the launch proceed
+
+**Redirected frameworks:**
+- **StoreKit** — dylib not loadable on iOS 6
+- **WebKit** — not present on iOS 6 (added in iOS 8)
+- **UIKit, CoreTelephony** — present but missing iOS 7+ symbols; our dylib re-exports the real frameworks and adds the missing constants
+
+**Not redirected** (present in iOS 6 dyld shared cache): Accounts, AdSupport, Social
 
 ### 2. Stub Library (`/usr/lib/iOS7Stubs.dylib`)
 
-Loaded by dyld as the StoreKit replacement. Provides stub classes for iOS 7+ symbols:
-- StoreKit: `SKReceiptRefreshRequest`, `SKPayment`, `SKPaymentQueue`, `SKProductsRequest`, `SKStoreProductViewController`
-- Foundation: `NSURLSession`, `NSURLSessionConfiguration`, `NSURLSessionTask`, `NSURLSessionDataTask`, `NSURLSessionUploadTask`
-- UIKit: `UIUserNotificationSettings`
-- WebKit: `WKWebView`, `WKWebViewConfiguration`
-- Math: `__sincosf_stret`, `__sincos_stret`
+Loaded by dyld as the replacement for patched frameworks. Uses `LC_REEXPORT_DYLIB` to re-export UIKit and CoreTelephony (so all original symbols still resolve), while adding:
+
+- **StoreKit stubs:** `SKReceiptRefreshRequest`, `SKPayment`, `SKPaymentQueue`, `SKProductsRequest`, `SKStoreProductViewController`, etc.
+- **Foundation stubs:** `NSURLSessionConfiguration`, `NSURLSessionTask`, `NSURLSessionDataTask`, etc.
+- **UIKit stubs:** `UIUserNotificationSettings`, plus iOS 7+ constants (`UITransitionContextToViewControllerKey`, `UIFontDescriptorTraitsAttribute`, etc.)
+- **WebKit stubs:** `WKWebView`, `WKWebViewConfiguration`, `WKNavigation`, etc.
+- **AdSupport stubs:** `ASIdentifierManager`
+- **Social stubs:** `SLComposeViewController`
+- **Math:** `__sincosf_stret`, `__sincos_stret` (compiler-generated, missing on iOS 6)
 
 ### 3. MobileSubstrate Tweak (runtime hooks)
 
-Injected into the CTRM process at launch. Provides:
+Injected into the CTRM process at launch:
 
-**Version spoofing:** `[[UIDevice currentDevice] systemVersion]` returns `"7.1.2"`
-
-**SDK bypasses:** IMA SDK version checks, HockeyApp `isPreiOS7Environment`, DDLog crash prevention
-
-**Exception suppression:** `+[NSException raise:format:]`, `-[NSException raise]`, and C-level `objc_exception_throw` hook — all suppress IMA SDK exceptions
-
-**Method stubs:** `-[NSBundle appStoreReceiptURL]`, `-[UIApplication beginBackgroundTaskWithName:expirationHandler:]`
-
-**Symbol rebinding:** fishhook-style patching of `__sincosf_stret` / `__sincos_stret` lazy symbol pointers
+- **Version spoofing:** `[[UIDevice currentDevice] systemVersion]` returns `"7.1.2"`
+- **SDK neutralization:** Branch SDK (`+[Branch getInstance]` → nil), OneSignal (`initWithLaunchOptions:` → no-op, `+[OneSignalTrackIAP canTrack]` → NO)
+- **IMA/Brightcove ads:** `IMAAdsLoader initWithSettings:` neutered (skips JS bridge creation), `BCOVIMASession requestAdsCuePoint:` skipped, `IMAAdsLoader requestAdsWithRequest:` → immediate failure
+- **BCOVCuePoint compare:** safe wrapper to prevent Brightcove SDK crash
+- **MPMoviePlayerControllerOld:** 33 methods added dynamically (iOS 6 internal variant lacks modern API)
+- **SDK bypasses:** IMA SDK version checks, HockeyApp `isPreiOS7Environment`, DDLog crash prevention
+- **Exception handling:** `+[NSException raise:format:]`, `-[NSException raise]`, C-level `objc_exception_throw` hook via MSHookFunction
+- **Method stubs:** `-[NSBundle appStoreReceiptURL]`, `-[UIApplication beginBackgroundTaskWithName:expirationHandler:]`
+- **Symbol rebinding:** fishhook-style patching of `__sincosf_stret` / `__sincos_stret` lazy symbol pointers
 
 ## Deb Package Layout
 
@@ -89,7 +99,7 @@ Injected into the CTRM process at launch. Provides:
     iOS7Stubs.dylib           ← MobileSubstrate injection (hooks + SpringBoard patcher)
     iOS7Stubs.plist           ← Filter: com.apple.springboard + com.zeptolab.ctrm
 /usr/lib/
-    iOS7Stubs.dylib           ← dyld loads this as StoreKit replacement
+    iOS7Stubs.dylib           ← dyld loads this as framework replacement
 /usr/bin/
     patch_binary              ← Standalone tool for manual use
 ```
@@ -101,7 +111,6 @@ Both dylib copies are the same file. MobileSubstrate loads one for hooks; dyld l
 ```
 magic/
 ├── README.md
-├── install.sh                  # Legacy all-in-one script (run on device)
 ├── deb/
 │   ├── Makefile                # build-on-device, package, deploy, clean
 │   └── DEBIAN/
@@ -118,37 +127,12 @@ magic/
     └── deploy-logger.sh        # Build & deploy script
 ```
 
-## Manual Build
-
-If you prefer to build manually on the device:
-
-```bash
-# Compile the tweak
-clang -arch armv7 -dynamiclib -fno-objc-arc -lobjc \
-  -framework CoreFoundation \
-  -o iOS7Stubs.dylib iOS7Stubs.m \
-  -Wl,-install_name,/Library/MobileSubstrate/DynamicLibraries/iOS7Stubs.dylib
-ldid -S iOS7Stubs.dylib
-
-# Compile the binary patcher
-clang -arch armv7 -o patch_binary patch_binary.c
-
-# Install
-cp iOS7Stubs.dylib /Library/MobileSubstrate/DynamicLibraries/
-cp iOS7Stubs.plist /Library/MobileSubstrate/DynamicLibraries/
-cp iOS7Stubs.dylib /usr/lib/iOS7Stubs.dylib
-
-# Respring to activate SpringBoard hook
-killall -9 SpringBoard
-
-# Now just install the IPA and tap the icon — patching is automatic
-```
-
 ## Environment
 
 | | Details |
 |---|---|
-| **Target device** | iPad, iOS 6.1.3, jailbroken |
-| **App** | Cut the Rope: Magic 1.0.0 (`com.zeptolab.ctrm`) |
+| **Target device** | iPad 2, iOS 6.1.3, jailbroken |
+| **App** | Cut the Rope: Magic (`com.zeptolab.ctrm`) |
+| **Tested versions** | 1.0.0 (fully playable), 1.4.0 (playable), 1.4.2 (launches, level freeze) |
 | **Required** | MobileSubstrate, ldid, AppSync |
 | **Optional** | clang (for compiling from source) |

@@ -1,4 +1,4 @@
-// iOS7Stubs - v9: Hook objc_exception_throw to catch IMA SDK @throw
+// iOS7Stubs - v10: Multi-version support, SDK neutralization, IMA/BCOV hooks
 // Provides stub implementations of iOS 7+ classes for iOS 6.1.3
 #include <objc/runtime.h>
 #include <objc/message.h>
@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <dirent.h>
+#include <dispatch/dispatch.h>
 
 #ifndef NS_ROOT_CLASS
 #define NS_ROOT_CLASS __attribute__((objc_root_class))
@@ -135,15 +136,20 @@ typedef void (*objc_exception_throw_t)(id exception);
 static objc_exception_throw_t orig_objc_exception_throw = NULL;
 
 static void my_objc_exception_throw(id exception) {
+    // Raw write() to verify hook is actually called (survives crashes)
+    const char rawmsg[] = ">>> EXCEPTION THROW HOOK CALLED <<<\n";
+    int logfd = open("/tmp/ios7stubs_debug.log", O_WRONLY|O_APPEND|O_CREAT, 0644);
+    if (logfd >= 0) { write(logfd, rawmsg, sizeof(rawmsg)-1); fsync(logfd); close(logfd); }
+
     // Check if this is an IMA SDK exception
     SEL reasonSel = sel_registerName("reason");
     SEL nameSel = sel_registerName("name");
     SEL utf8Sel = sel_registerName("UTF8String");
 
-    id reason = ((id(*)(id,SEL))objc_msgSend)(exception, reasonSel);
-    id name = ((id(*)(id,SEL))objc_msgSend)(exception, nameSel);
-    const char *reasonStr = reason ? ((const char*(*)(id,SEL))objc_msgSend)(reason, utf8Sel) : "";
-    const char *nameStr = name ? ((const char*(*)(id,SEL))objc_msgSend)(name, utf8Sel) : "";
+    id reason = exception ? ((id(*)(id,SEL))objc_msgSend)(exception, reasonSel) : nil;
+    id name = exception ? ((id(*)(id,SEL))objc_msgSend)(exception, nameSel) : nil;
+    const char *reasonStr = reason ? ((const char*(*)(id,SEL))objc_msgSend)(reason, utf8Sel) : "(nil)";
+    const char *nameStr = name ? ((const char*(*)(id,SEL))objc_msgSend)(name, utf8Sel) : "(nil)";
 
     char buf[512];
     snprintf(buf, sizeof(buf), ">>> objc_exception_throw: name=%s reason=%s <<<", nameStr, reasonStr);
@@ -177,6 +183,69 @@ static void my_objc_exception_throw(id exception) {
     }
     // Should never reach here since objc_exception_throw is noreturn
     __builtin_unreachable();
+}
+
+// ============================================
+// IMA/Brightcove ad loading — neutralize entirely
+// The IMA SDK creates a WKWebView JS bridge that hangs on iOS 6.
+// The bridge initialization is async: it loads JS into WKWebView and waits
+// for a "ready" callback that never comes (our WKWebView stub doesn't work).
+// The SDK waits for bridge ready BEFORE calling requestAdsWithRequest:,
+// so hooking that method alone is insufficient.
+// Fix: hook IMAAdsLoader initWithSettings: to skip bridge creation and
+//      schedule an immediate failure notification to the delegate.
+// ============================================
+
+static id hooked_IMAAdsLoader_initWithSettings(id self, SEL _cmd, id settings) {
+    debugLog("IMAAdsLoader initWithSettings: -> neutered (no JS bridge)");
+    // Don't call original — skip JS bridge creation entirely.
+    // Store settings so property access doesn't crash.
+    SEL setSettingsSel = sel_registerName("setSettings:");
+    ((void(*)(id,SEL,id))objc_msgSend)(self, setSettingsSel, settings);
+    // Schedule failure notification on next run loop iteration.
+    // The delegate is set after init, so we need to defer.
+    typedef void (^dispatch_block_t2)(void);
+    dispatch_block_t2 block = ^{
+        debugLog("IMAAdsLoader: firing deferred failure notification");
+        SEL delegateSel = sel_registerName("delegate");
+        id delegate = ((id(*)(id,SEL))objc_msgSend)(self, delegateSel);
+        if (delegate) {
+            SEL failSel = sel_registerName("adsLoader:failedWithErrorData:");
+            if (((signed char(*)(id,SEL,SEL))objc_msgSend)(delegate, sel_registerName("respondsToSelector:"), failSel)) {
+                ((void(*)(id,SEL,id,id))objc_msgSend)(delegate, failSel, self, nil);
+                debugLog("IMAAdsLoader: notified delegate of failure");
+            } else {
+                debugLog("IMAAdsLoader: delegate doesn't respond to failure selector");
+            }
+        } else {
+            debugLog("IMAAdsLoader: no delegate set yet");
+        }
+    };
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * 1000000000ull)),
+                   dispatch_get_main_queue(), block);
+    return self;
+}
+
+static void hooked_BCOVIMASession_requestAdsCuePoint(id self, SEL _cmd, id cuePoint) {
+    debugLog("BCOVIMASession requestAdsCuePoint: -> skipped (no ads on iOS 6)");
+    SEL failSel = sel_registerName("adsLoader:failedWithErrorData:");
+    if (((signed char(*)(id,SEL,SEL))objc_msgSend)(self, sel_registerName("respondsToSelector:"), failSel)) {
+        ((void(*)(id,SEL,id,id))objc_msgSend)(self, failSel, nil, nil);
+        debugLog("BCOVIMASession: triggered failure on self");
+    }
+}
+
+static void hooked_IMAAdsLoader_requestAds(id self, SEL _cmd, id request) {
+    debugLog("IMAAdsLoader requestAdsWithRequest: -> immediate failure");
+    SEL delegateSel = sel_registerName("delegate");
+    id delegate = ((id(*)(id,SEL))objc_msgSend)(self, delegateSel);
+    if (delegate) {
+        SEL failSel = sel_registerName("adsLoader:failedWithErrorData:");
+        if (((signed char(*)(id,SEL,SEL))objc_msgSend)(delegate, sel_registerName("respondsToSelector:"), failSel)) {
+            ((void(*)(id,SEL,id,id))objc_msgSend)(delegate, failSel, self, nil);
+            debugLog("IMAAdsLoader: notified delegate of failure");
+        }
+    }
 }
 
 // ============================================
@@ -260,8 +329,6 @@ static void installSDKHooks(void) {
         if (m) { method_setImplementation(m, (IMP)hooked_OneSignal_init_short); debugLog("Hooked -[OneSignal initWithLaunchOptions:]"); }
 
         sdkHooksInstalled = 1;
-    } else {
-        debugLog("OneSignal class not yet available");
     }
 
     // --- OneSignalTrackIAP --- the specific crash point
@@ -405,6 +472,45 @@ static void installHooks(void) {
     // Neutralize Branch SDK + OneSignal (crash on iOS 6 due to iOS 7+ CF APIs)
     installSDKHooks();
 
+    // Hook BCOVCuePoint compare: — crashes when argument is nil/invalid type
+    Class bcovCuePointClass = objc_getClass("BCOVCuePoint");
+    if (bcovCuePointClass) {
+        SEL compareSel = sel_registerName("compare:");
+        Method m = class_getInstanceMethod(bcovCuePointClass, compareSel);
+        if (m) {
+            IMP safeCompare = imp_implementationWithBlock(^int(id self2, id other) {
+                if (!other) return 0; // NSOrderedSame
+                // Try to compare positions safely
+                SEL posSel = sel_registerName("position");
+                // Both respond to position? If not, return same
+                if (!((signed char(*)(id,SEL,SEL))objc_msgSend)(self2, sel_registerName("respondsToSelector:"), posSel) ||
+                    !((signed char(*)(id,SEL,SEL))objc_msgSend)(other, sel_registerName("respondsToSelector:"), posSel)) {
+                    return 0;
+                }
+                // Just return NSOrderedSame — safe fallback
+                return 0;
+            });
+            method_setImplementation(m, safeCompare);
+            debugLog("Hooked -[BCOVCuePoint compare:] (safe wrapper)");
+        }
+    }
+
+    // Neutralize IMA SDK — hook initWithSettings: to prevent JS bridge creation
+    Class imaLoaderClass2 = objc_getClass("IMAAdsLoader");
+    if (imaLoaderClass2) {
+        Method m = class_getInstanceMethod(imaLoaderClass2, sel_registerName("initWithSettings:"));
+        if (m) { method_setImplementation(m, (IMP)hooked_IMAAdsLoader_initWithSettings); debugLog("Hooked -[IMAAdsLoader initWithSettings:]"); }
+        m = class_getInstanceMethod(imaLoaderClass2, sel_registerName("requestAdsWithRequest:"));
+        if (m) { method_setImplementation(m, (IMP)hooked_IMAAdsLoader_requestAds); debugLog("Hooked -[IMAAdsLoader requestAdsWithRequest:]"); }
+    }
+
+    // Also hook BCOVIMASession requestAdsCuePoint: as additional safety
+    Class bcovIMASessionClass = objc_getClass("BCOVIMASession");
+    if (bcovIMASessionClass) {
+        Method m = class_getInstanceMethod(bcovIMASessionClass, sel_registerName("requestAdsCuePoint:"));
+        if (m) { method_setImplementation(m, (IMP)hooked_BCOVIMASession_requestAdsCuePoint); debugLog("Hooked -[BCOVIMASession requestAdsCuePoint:]"); }
+    }
+
     // Add missing methods to MPMoviePlayerControllerOld (iOS 6 internal variant
     // lacks MPMediaPlayback protocol and newer MPMoviePlayerController API)
     Class mpOldClass = objc_getClass("MPMoviePlayerControllerOld");
@@ -443,7 +549,22 @@ static void installHooks(void) {
                 return ((id(*)(id,SEL))objc_msgSend)(v, sel_registerName("init"));
             })},
             {"backgroundView",               "@@:",  imp_implementationWithBlock(^id(id s){ return nil; })},
-            {"play",                         "v@:",   imp_implementationWithBlock(^(id s){})},
+            {"play",                         "v@:",   imp_implementationWithBlock(^(id s){
+                debugLog("MPMoviePlayerControllerOld: play called -> posting finish notification");
+                // Post finish notification so app knows "video" ended
+                Class NSNotificationCenter = objc_getClass("NSNotificationCenter");
+                id center = ((id(*)(Class,SEL))objc_msgSend)(NSNotificationCenter, sel_registerName("defaultCenter"));
+                Class NSString = objc_getClass("NSString");
+                id notifName = ((id(*)(Class,SEL,const char*))objc_msgSend)(NSString,
+                    sel_registerName("stringWithUTF8String:"), "MPMoviePlayerPlaybackDidFinishNotification");
+                // Post after a brief delay to let the caller finish setup
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(100000000ull)), // 0.1s
+                    dispatch_get_main_queue(), ^{
+                        ((void(*)(id,SEL,id,id))objc_msgSend)(center,
+                            sel_registerName("postNotificationName:object:"), notifName, s);
+                        debugLog("MPMoviePlayerControllerOld: finish notification posted");
+                    });
+            })},
             {"pause",                        "v@:",   imp_implementationWithBlock(^(id s){})},
             {"stop",                         "v@:",   imp_implementationWithBlock(^(id s){})},
             {"playbackState",                "i@:",   imp_implementationWithBlock(^int(id s){ return 0; })},
@@ -1220,12 +1341,14 @@ static char *findCTRMBinary(void) {
 }
 
 // Frameworks to redirect through our stubs dylib.
-// Category A: completely absent on iOS 6 (no dylib in shared cache)
+// Category A: dylib missing from disk AND shared cache on iOS 6
 // Category B: present on iOS 6 but missing iOS 7+ symbols — our dylib
 //             re-exports the real framework and adds the missing symbols
+// NOTE: Accounts, AdSupport, Social are in the iOS 6 dyld shared cache
+//       and DO NOT need redirection. Redirecting them breaks ordinal binding.
 static const char *REDIRECT_FRAMEWORKS[] = {
-    // Category A: absent
-    "StoreKit", "Accounts", "AdSupport", "Social", "WebKit",
+    // Category A: truly absent (StoreKit dylib not loadable; WebKit added in iOS 8)
+    "StoreKit", "WebKit",
     // Category B: present but need iOS 7+ symbol additions (re-exported)
     "UIKit", "CoreTelephony"
 };

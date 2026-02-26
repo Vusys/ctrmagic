@@ -2,7 +2,7 @@ DEVICE ?= ipad
 DEVICE_USER ?= root
 DEVICE_PORT ?= 22
 PACKAGE_ID = com.local.ctrm-compat
-VERSION = 1.0.1
+VERSION = 1.1.0
 
 DEVICE_PASS ?=
 
