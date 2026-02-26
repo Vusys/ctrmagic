@@ -1,5 +1,45 @@
 // iOS7Stubs - v10: Multi-version support, SDK neutralization, IMA/BCOV hooks
-// Provides stub implementations of iOS 7+ classes for iOS 6.1.3
+//
+// iOS 6 compatibility shim for Cut the Rope: Magic (CTRM).
+// This single file serves THREE roles depending on who loads it:
+//
+// 1. SPRINGBOARD PATCHER (/Library/MobileSubstrate/DynamicLibraries/iOS7Stubs.dylib)
+//    MobileSubstrate injects this into SpringBoard. When the user taps the CTRM
+//    icon, we intercept the launch, rewrite the app binary's LC_LOAD_DYLIB entries
+//    to point to our stubs dylib, back up the original, and re-sign with ldid —
+//    all before the app process starts.
+//
+// 2. RUNTIME HOOKS (/Library/MobileSubstrate/DynamicLibraries/iOS7Stubs.dylib)
+//    MobileSubstrate also injects this into the CTRM process itself. Here we
+//    install method swizzles and C-level hooks that fix runtime crashes: version
+//    spoofing, SDK neutralization, exception suppression, missing method stubs.
+//
+// 3. STUB LIBRARY (/usr/lib/iOS7Stubs.dylib)
+//    dyld loads this as the replacement for patched framework references. It
+//    provides stub classes (StoreKit, NSURLSession, WKWebView, etc.) and exports
+//    missing symbols. Uses LC_REEXPORT_DYLIB to re-export UIKit and CoreTelephony
+//    so their existing symbols still resolve while adding iOS 7+ constants.
+//
+// Both copies on disk are the same file — MobileSubstrate loads one for hooks,
+// dyld loads the other for stub symbol resolution.
+//
+// Development history (see git log for full details):
+//   v7  (6673bac) - Initial: version spoofing, StoreKit/NSURLSession/WKWebView stubs
+//   v9  (acd2aaa) - Exception hooks, fishhook for __sincosf_stret, DDLog crash fix,
+//                    NSBundle appStoreReceiptURL, beginBackgroundTaskWithName
+//   v9+ (d15de36) - SpringBoard auto-patcher (patch-on-first-launch)
+//   v9+ (dcae8ce) - Fix FAT magic endianness, dylib compatibility_version, SB guard
+//   v9+ (71247c2) - Multi-version support (ctrm.premium/ctrm.release/ctrm),
+//                    AdSupport/Social stubs, patch all missing frameworks
+//   v10 (c4fc50d) - UIKit/CoreTelephony re-export, OneSignal/Branch neutralization,
+//                    MPMoviePlayerControllerOld methods, NSUserActivity, iOS 7+ constants
+//   v10 (b616ab2) - Remove Accounts/AdSupport/Social from redirect list (broke ordinal
+//                    binding), IMA/BCOV ad hooks, BCOVCuePoint safe wrapper
+//
+// Tested on: iPad 2 (iOS 6.1.3), iPad 4 (iOS 6.1.3, tethered boot)
+// Versions:  v1.0.0 fully playable, v1.1.0-v1.4.2 launch (menus work, gameplay
+//            freezes), v1.5.0+ untested, v1.9.0+ not patchable (arm64 only)
+
 #include <objc/runtime.h>
 #include <objc/message.h>
 #include <stdlib.h>
@@ -19,6 +59,9 @@
 #define NS_ROOT_CLASS __attribute__((objc_root_class))
 #endif
 
+// Debug log — appends to /tmp/ios7stubs_debug.log on the device.
+// Read with: cat /tmp/ios7stubs_debug.log
+// Clear with: rm /tmp/ios7stubs_debug.log
 static void debugLog(const char *msg) {
     FILE *f = fopen("/tmp/ios7stubs_debug.log", "a");
     if (f) { fprintf(f, "%s\n", msg); fclose(f); }
@@ -27,6 +70,16 @@ static void debugLog(const char *msg) {
 // ============================================
 // Version spoofing hooks
 // ============================================
+// CTRM and its embedded SDKs check [[UIDevice currentDevice] systemVersion]
+// and refuse to run on anything below iOS 7. We return "7.1.2" to pass these
+// checks. The string is retained 3 extra times to ensure it survives any
+// autorelease pools — it's a global singleton returned on every call.
+//
+// Additional version checks hooked:
+//   - IMAEnvironmentUtils: verifyRuntimeVersion, iOSVersion, minimalRuntimeVersion
+//     (Google IMA ad SDK checks OS version before loading ads)
+//   - IMAAdsLoader: processVersionTooOldError (IMA error handler we suppress)
+//   - BITHockeyBaseManager: isPreiOS7Environment (HockeyApp crash reporter)
 
 static id g_fakeVersion = nil;
 static IMP g_original_systemVersion = nil;
@@ -39,6 +92,8 @@ static void createFakeVersion(void) {
         SEL initSel = sel_registerName("initWithUTF8String:");
         id str = ((id(*)(Class,SEL))objc_msgSend)(NSString, allocSel);
         g_fakeVersion = ((id(*)(id,SEL,const char*))objc_msgSend)(str, initSel, "7.1.2");
+        // Retain multiple times — this string is a global singleton returned on
+        // every systemVersion call, so it must never be deallocated.
         ((id(*)(id,SEL))objc_msgSend)(g_fakeVersion, sel_registerName("retain"));
         ((id(*)(id,SEL))objc_msgSend)(g_fakeVersion, sel_registerName("retain"));
         ((id(*)(id,SEL))objc_msgSend)(g_fakeVersion, sel_registerName("retain"));
@@ -66,6 +121,11 @@ static void hooked_processVersionTooOldError(id self, SEL _cmd) {}
 static BOOL hooked_isPreiOS7Environment(id self, SEL _cmd) { return NO; }
 
 // Hook +[NSException raise:format:] class method
+// The IMA ad SDK throws NSExceptions when it detects an unsupported iOS version
+// or when its WKWebView JS bridge fails. These exceptions are thrown via both
+// ObjC method dispatch (+raise:format:, -raise) and C-level @throw.
+// We intercept all three paths and suppress IMA-related exceptions while
+// letting other exceptions through to preserve normal crash reporting.
 static IMP g_original_NSException_class_raise = nil;
 
 static void hooked_NSException_class_raise(id self, SEL _cmd, id name, id format, ...) {
@@ -129,14 +189,25 @@ static void hooked_NSException_instance_raise(id self, SEL _cmd) {
 
 // ============================================
 // C-level hook for objc_exception_throw
-// This catches @throw statements which bypass ObjC method dispatch
 // ============================================
+// The ObjC method hooks above only catch exceptions raised via
+// +[NSException raise:format:] or -[NSException raise]. But @throw
+// statements compile to a direct call to objc_exception_throw(), which
+// bypasses ObjC method dispatch entirely. The IMA SDK uses @throw in
+// some code paths, so we need a C-level hook via MSHookFunction
+// (MobileSubstrate's function-pointer-level hooking, similar to fishhook
+// but works on non-lazy symbols in the dyld shared cache).
+//
+// When we suppress an exception, we can't just "return" because
+// objc_exception_throw is __attribute__((noreturn)). Instead we call
+// pthread_exit(NULL) to kill just the current thread. This is only safe
+// on background threads — on the main thread it would terminate the app.
 
 typedef void (*objc_exception_throw_t)(id exception);
 static objc_exception_throw_t orig_objc_exception_throw = NULL;
 
 static void my_objc_exception_throw(id exception) {
-    // Raw write() to verify hook is actually called (survives crashes)
+    // Raw write() instead of debugLog() — survives even if fopen crashes
     const char rawmsg[] = ">>> EXCEPTION THROW HOOK CALLED <<<\n";
     int logfd = open("/tmp/ios7stubs_debug.log", O_WRONLY|O_APPEND|O_CREAT, 0644);
     if (logfd >= 0) { write(logfd, rawmsg, sizeof(rawmsg)-1); fsync(logfd); close(logfd); }
@@ -186,15 +257,27 @@ static void my_objc_exception_throw(id exception) {
 }
 
 // ============================================
-// IMA/Brightcove ad loading — neutralize entirely
-// The IMA SDK creates a WKWebView JS bridge that hangs on iOS 6.
-// The bridge initialization is async: it loads JS into WKWebView and waits
-// for a "ready" callback that never comes (our WKWebView stub doesn't work).
-// The SDK waits for bridge ready BEFORE calling requestAdsWithRequest:,
-// so hooking that method alone is insufficient.
-// Fix: hook IMAAdsLoader initWithSettings: to skip bridge creation and
-//      schedule an immediate failure notification to the delegate.
+// IMA/Brightcove ad loading — neutralize entirely (added in b616ab2)
 // ============================================
+// CTRM uses the Google IMA SDK + Brightcove player for video ads.
+// The IMA SDK creates a WKWebView-based JavaScript bridge to communicate
+// with ad servers. On iOS 6, our WKWebView stub is a no-op shell — it
+// doesn't actually render or execute JS. The bridge initialization is
+// async: IMA loads JS into WKWebView and waits for a "ready" callback
+// that never fires. This causes the SDK to hang indefinitely.
+//
+// Critically, the SDK waits for bridge readiness BEFORE ever calling
+// requestAdsWithRequest:, so hooking that method alone is insufficient —
+// the app hangs before it gets there.
+//
+// Fix: hook IMAAdsLoader initWithSettings: to skip the original init
+// entirely (no bridge creation), then schedule a deferred failure
+// notification to the delegate via dispatch_after. The deferral is
+// necessary because the delegate is set AFTER init returns.
+//
+// The BCOVIMASession requestAdsCuePoint: and IMAAdsLoader
+// requestAdsWithRequest: hooks are additional safety nets — they
+// immediately notify the delegate of failure if somehow reached.
 
 static id hooked_IMAAdsLoader_initWithSettings(id self, SEL _cmd, id settings) {
     debugLog("IMAAdsLoader initWithSettings: -> neutered (no JS bridge)");
@@ -249,10 +332,26 @@ static void hooked_IMAAdsLoader_requestAds(id self, SEL _cmd, id request) {
 }
 
 // ============================================
-// Branch SDK + OneSignal neutralization
-// These SDKs use iOS 7+/8+ APIs that crash on iOS 6 (CoreFoundation SIGTRAP)
-// Crash chain: ThirdPartyHelper -> OneSignal init -> OneSignalTrackIAP canTrack -> CF crash
+// Branch SDK + OneSignal neutralization (added in c4fc50d)
 // ============================================
+// CTRM embeds the Branch.io deep linking SDK and OneSignal push notification
+// SDK. Both use iOS 7+/8+ CoreFoundation APIs that don't exist on iOS 6.
+//
+// The crash chain on iOS 6 (from crash log analysis):
+//   App launch → ThirdPartyHelper → OneSignal initWithLaunchOptions:
+//   → OneSignalTrackIAP +[canTrack] → CoreFoundation SIGTRAP
+//
+// The SIGTRAP is a CoreFoundation trap instruction hit when calling an API
+// that was added in iOS 7 (likely related to CF property list or notification
+// internals). Since we can't patch CoreFoundation itself, we prevent the
+// SDKs from initializing at all.
+//
+// Branch: +[Branch getInstance] → return nil (prevents all Branch activity)
+// OneSignal: all init variants → no-op, +[OneSignalTrackIAP canTrack] → NO
+//            +[OneSignal defaultClient] → nil
+//
+// These classes are loaded lazily (not at launch), so we also hook them via
+// the dyld image-loaded callback (imageLoadedCallback) to catch late loading.
 
 // Branch: hook class methods
 static id hooked_Branch_getInstance(id self, SEL _cmd) {
@@ -340,8 +439,13 @@ static void installSDKHooks(void) {
     }
 }
 
-// DDLog hooks - CocoaLumberjack crashes in DDLogMessage init on iOS 6
-// because dispatch_queue_get_label or other APIs return unexpected values
+// DDLog hooks — CocoaLumberjack logging framework crash prevention
+// CocoaLumberjack's DDLogMessage init calls dispatch_queue_get_label() or
+// similar GCD APIs that return unexpected values on iOS 6 (the dispatch
+// queue label API was enhanced in iOS 7). The crash manifests in
+// DDLogMessage's initWithMessage: during string formatting with nil pointers.
+// Fix: suppress all DDLog messages (no-op the class method) and bypass
+// DDLogMessage init entirely. This disables in-app logging but prevents crashes.
 static IMP g_original_DDLog_log = nil;
 
 static void hooked_DDLog_log(id self, SEL _cmd, BOOL async, int level, int flag,
@@ -359,14 +463,18 @@ static id hooked_DDLogMessage_init(id self, SEL _cmd, id msg, int level, int fla
 }
 
 // Stub for -[NSBundle appStoreReceiptURL] (iOS 7+)
-// Returns nil - no App Store receipt available on iOS 6
+// The app calls this to find the App Store purchase receipt for receipt
+// validation. The method doesn't exist on iOS 6 — calling it would crash
+// with "unrecognized selector". We return nil (no receipt available).
 static id stub_appStoreReceiptURL(id self, SEL _cmd) {
     debugLog("NSBundle appStoreReceiptURL -> nil");
     return nil;
 }
 
 // Stub for -[UIApplication beginBackgroundTaskWithName:expirationHandler:] (iOS 7+)
-// Calls the iOS 6 equivalent without the name parameter
+// iOS 7 added a name parameter for debugging background tasks. iOS 6 only has
+// beginBackgroundTaskWithExpirationHandler:. We forward to the iOS 6 variant,
+// dropping the name parameter.
 static unsigned int stub_beginBackgroundTaskWithName(id self, SEL _cmd, id name, id handler) {
     debugLog("UIApplication beginBackgroundTaskWithName -> forwarding to iOS 6 API");
     SEL ios6Sel = sel_registerName("beginBackgroundTaskWithExpirationHandler:");
@@ -472,7 +580,12 @@ static void installHooks(void) {
     // Neutralize Branch SDK + OneSignal (crash on iOS 6 due to iOS 7+ CF APIs)
     installSDKHooks();
 
-    // Hook BCOVCuePoint compare: — crashes when argument is nil/invalid type
+    // Hook BCOVCuePoint compare: — Brightcove video SDK crash fix (b616ab2)
+    // When we removed Accounts/AdSupport/Social from the framework redirect list
+    // (because they exist in the iOS 6 dyld shared cache and redirecting them broke
+    // ordinal symbol binding), the Brightcove SDK started crashing in BCOVCuePoint
+    // compare: with a nil or invalid-type argument. The original compare: doesn't
+    // check for nil. Our safe wrapper returns NSOrderedSame (0) for any edge case.
     Class bcovCuePointClass = objc_getClass("BCOVCuePoint");
     if (bcovCuePointClass) {
         SEL compareSel = sel_registerName("compare:");
@@ -511,8 +624,18 @@ static void installHooks(void) {
         if (m) { method_setImplementation(m, (IMP)hooked_BCOVIMASession_requestAdsCuePoint); debugLog("Hooked -[BCOVIMASession requestAdsCuePoint:]"); }
     }
 
-    // Add missing methods to MPMoviePlayerControllerOld (iOS 6 internal variant
-    // lacks MPMediaPlayback protocol and newer MPMoviePlayerController API)
+    // Add missing methods to MPMoviePlayerControllerOld (added in c4fc50d)
+    // iOS 6 has an internal class MPMoviePlayerControllerOld that lacks the
+    // MPMediaPlayback protocol methods and modern MPMoviePlayerController API.
+    // The Brightcove/IMA ad player tries to call methods like prepareToPlay,
+    // setControlStyle:, play, view, etc. on this class, causing "unrecognized
+    // selector" crashes. We dynamically add 33+ stub methods.
+    //
+    // The "play" method is special: instead of actually playing video (impossible
+    // since the ad content can't load), it posts MPMoviePlayerPlaybackDidFinish-
+    // Notification after a 0.1s delay so the app thinks the "ad" finished and
+    // proceeds to gameplay. Without this, the app would wait forever for ad
+    // completion. (Added in b616ab2)
     Class mpOldClass = objc_getClass("MPMoviePlayerControllerOld");
     if (mpOldClass) {
         struct { const char *name; const char *types; IMP impl; } mpMethods[] = {
@@ -613,16 +736,22 @@ static void installHooks(void) {
     }
 
     // Hook objc_exception_throw at C level via MobileSubstrate's MSHookFunction
-    // This catches @throw statements which don't go through ObjC message dispatch
+    // This is the third and final layer of exception interception (after the
+    // +raise:format: and -raise ObjC method hooks). @throw compiles to a direct
+    // call to objc_exception_throw() which bypasses method dispatch.
+    // MSHookFunction patches the function pointer in-place (like a trampoline).
+    // We try two lookup paths because MobileSubstrate's symbol availability
+    // varies between jailbreak versions.
     typedef void (*MSHookFunction_t)(void *symbol, void *replacement, void **original);
     MSHookFunction_t MSHookFunction_ptr = NULL;
 
-    // First try RTLD_DEFAULT (already loaded)
+    // First try RTLD_DEFAULT — symbol may already be in the global symbol table
     MSHookFunction_ptr = (MSHookFunction_t)dlsym(RTLD_DEFAULT, "MSHookFunction");
     if (MSHookFunction_ptr) {
         debugLog("Found MSHookFunction via RTLD_DEFAULT");
     } else {
-        // Try loading libsubstrate directly (the actual lib, not bootstrap)
+        // Fallback: explicitly load libsubstrate.dylib (the real library, not
+        // the bootstrap stub that MobileSubstrate uses for injection)
         void *ms = dlopen("/usr/lib/libsubstrate.dylib", RTLD_NOW);
         if (ms) {
             MSHookFunction_ptr = (MSHookFunction_t)dlsym(ms, "MSHookFunction");
@@ -660,9 +789,15 @@ static void installHooks(void) {
 }
 
 // ============================================
-// Late hook installer - watches for lazily-loaded classes
-// Uses CFRunLoopObserver to check before each run loop iteration
+// Late hook installer — watches for lazily-loaded SDK classes
 // ============================================
+// The IMA SDK, HockeyApp, and other third-party frameworks are not loaded
+// at app launch — they're loaded lazily when first accessed (e.g., when
+// the ad system initializes). This means the classes we want to hook
+// (IMAEnvironmentUtils, IMAAdsLoader, BITHockeyBaseManager) don't exist
+// yet during installHooks(). We register a dyld image-loaded callback
+// that fires every time a new dylib/framework is loaded into the process,
+// and re-attempt hooking each time until all target classes are found.
 
 static int lateHooksInstalled = 0;
 
@@ -735,6 +870,13 @@ static void imageLoadedCallback(const struct mach_header *mh, intptr_t slide) {
     }
 }
 
+// +load entry point — MobileSubstrate calls this when the dylib is injected.
+// We check whether we're in SpringBoard or in the CTRM app process.
+// In SpringBoard: skip runtime hooks (they'd break SpringBoard)
+// In CTRM: install all hooks
+// The guard was added in dcae8ce after discovering that installHooks() was
+// running in SpringBoard and crashing it (version spoofing + exception hooks
+// don't belong in the system UI process).
 NS_ROOT_CLASS @interface _iOS7StubsHooker { Class isa; } + (void)load; @end
 @implementation _iOS7StubsHooker
 + (void)load {
@@ -750,8 +892,18 @@ NS_ROOT_CLASS @interface _iOS7StubsHooker { Class isa; } + (void)load; @end
 
 // ============================================
 // Stub base macro with correct instance sizes
-// Instance sizes from iOS 8.4.1 class dump trace
 // ============================================
+// Every iOS 7+ class referenced by CTRM needs a stub implementation so dyld
+// can resolve the class symbol. The macro creates a minimal root class with
+// manual memory management (alloc/retain/release/dealloc).
+//
+// Instance sizes come from class-dumping iOS 8.4.1 on a reference device
+// (see tweaks/CTRMLogger.m for the tracing tweak used). The sizes must be
+// at least as large as the real class to avoid heap corruption if any code
+// writes to instance variable offsets. Sizes are padded up to 8-byte alignment.
+//
+// The original v7 used a flat 64 bytes for everything — the sized version was
+// added in v9 (acd2aaa) to be more precise.
 
 #define SAFE_STUB_SIZED(name, size) \
 NS_ROOT_CLASS @interface name { Class isa; } @end \
@@ -773,32 +925,46 @@ NS_ROOT_CLASS @interface name { Class isa; } @end \
 } \
 @end
 
-// StoreKit classes
+// StoreKit classes — StoreKit.framework's dylib is not loadable on iOS 6
+// (it exists on disk but fails to load). CTRM uses in-app purchases so it
+// references all of these classes. Our stubs are no-ops that silently fail.
 SAFE_STUB_SIZED(SKReceiptRefreshRequest, 16)   // real: 12, pad to 16
 SAFE_STUB_SIZED(SKPayment, 8)
 SAFE_STUB_SIZED(SKPaymentQueue, 8)
 SAFE_STUB_SIZED(SKProductsRequest, 16)          // real: 12, pad to 16
 SAFE_STUB_SIZED(SKStoreProductViewController, 448) // real: 420, pad up
-SAFE_STUB_SIZED(SKStoreReviewController, 8)         // iOS 10.3+
-SAFE_STUB_SIZED(SKProductStorePromotionController, 8) // iOS 11+
+SAFE_STUB_SIZED(SKStoreReviewController, 8)         // iOS 10.3+ (v1.5.0+ links this)
+SAFE_STUB_SIZED(SKProductStorePromotionController, 8) // iOS 11+ (v1.7.0+ links this)
 
-// AdSupport
+// AdSupport — the framework IS in the iOS 6 shared cache, but the class
+// ASIdentifierManager is referenced by SDKs that may try to instantiate it
+// directly. We provide a stub that returns a zeroed advertising identifier.
 SAFE_STUB_SIZED(ASIdentifierManager, 8)
 
-// Social
+// Social — similarly present on iOS 6, but the SLComposeViewController class
+// is used for share sheets. Our stub reports "not available" for all services.
 SAFE_STUB_SIZED(SLComposeViewController, 448)
 
-// Foundation/NSURLSession classes
+// Foundation/NSURLSession classes — NSURLSession was added in iOS 7 as the
+// replacement for NSURLConnection. CTRM's SDKs (Branch, OneSignal, analytics)
+// use NSURLSession for network requests. Our stubs accept all calls but never
+// actually make network requests — completion handlers receive nil data.
 SAFE_STUB_SIZED(NSURLSessionConfiguration, 192)
 SAFE_STUB_SIZED(NSURLSessionTask, 232)
 SAFE_STUB_SIZED(NSURLSessionDataTask, 232)
 SAFE_STUB_SIZED(NSURLSessionUploadTask, 232)
 SAFE_STUB_SIZED(NSURLSession, 36)
 
-// UIKit
+// UIKit — UIUserNotificationSettings was added in iOS 8 for the new
+// notification permission system. CTRM registers for push notifications
+// using this class. Our stub returns "no permissions granted".
 SAFE_STUB_SIZED(UIUserNotificationSettings, 16) // real: 12, pad to 16
 
-// WebKit
+// WebKit — WKWebView was added in iOS 8. The IMA ad SDK uses it for its
+// JavaScript bridge to load and display video ads. Our stub is a no-op
+// shell: it accepts all calls but doesn't render anything. This is why the
+// IMA SDK hangs waiting for its JS bridge "ready" callback (see the
+// IMAAdsLoader initWithSettings: hook above for the full fix).
 SAFE_STUB_SIZED(WKWebViewConfiguration, 80)     // real: 76, pad to 80
 SAFE_STUB_SIZED(WKWebView, 448)                 // real: 444, pad to 448
 
@@ -826,15 +992,19 @@ SAFE_STUB_SIZED(WKWebView, 448)                 // real: 444, pad to 448
 
 // ============================================
 // SKPaymentQueue methods
-// Real: instanceSize=8, returns singleton, canMakePayments=YES
+// Real: instanceSize=8, returns singleton
 // ============================================
+// canMakePayments returns YES — the app checks this on startup and shows
+// different UI if payments are unavailable. Returning YES lets it show the
+// normal store UI (which just silently fails when purchases are attempted).
+// The original v7 returned NO but this caused visual glitches in some versions.
 static id _queue = nil;
 @implementation SKPaymentQueue (M)
 + (id)defaultQueue {
     if (!_queue) _queue = [[self alloc] init];
     return _queue;
 }
-+ (signed char)canMakePayments { return 1; } // App checks this - return YES
++ (signed char)canMakePayments { return 1; }
 - (void)addPayment:(id)p {}
 - (void)restoreCompletedTransactions {}
 - (void)restoreCompletedTransactionsWithApplicationUsername:(id)u {}
@@ -932,9 +1102,12 @@ static id _queue = nil;
 @end
 
 // ============================================
-// NSUserActivity methods (iOS 8+)
-// Used by Branch SDK for Universal Links / Spotlight
+// NSUserActivity methods (iOS 8+, added in c4fc50d)
 // ============================================
+// NSUserActivity was added in iOS 8 for Handoff, Spotlight indexing, and
+// Universal Links. The Branch SDK uses it for deep link attribution.
+// Since we neutralize Branch entirely, this stub just needs to exist so
+// the class symbol resolves and property access doesn't crash.
 SAFE_STUB_SIZED(NSUserActivity, 64)
 @implementation NSUserActivity (M)
 - (id)initWithActivityType:(id)type { return self; }
@@ -1126,10 +1299,19 @@ static id _session = nil;
 @end
 
 // ============================================
-// Missing math functions (added in later iOS versions)
-// __sincosf_stret and __sincos_stret compute sin+cos simultaneously
-// These are compiler-generated calls that don't exist in iOS 6 libSystem
+// Missing math functions (__sincosf_stret / __sincos_stret)
 // ============================================
+// When CTRM is compiled with a newer SDK, the compiler may emit calls to
+// __sincosf_stret (float) and __sincos_stret (double) — optimized functions
+// that compute sin and cos simultaneously and return both via a struct.
+// These functions exist in iOS 7+ libSystem but not in iOS 6.
+//
+// Without this fix, the app crashes with "symbol not found: ___sincosf_stret"
+// when any game code calls sinf/cosf in a pattern the compiler optimizes.
+//
+// The implementations here are simple wrappers around sinf/cosf and sin/cos.
+// They're exported with default visibility so they can be found by the
+// fishhook rebinder below.
 
 #include <math.h>
 
@@ -1153,16 +1335,34 @@ struct __sincos_stret_result __sincos_stret(double x) {
 }
 
 // ============================================
-// Exported symbols
+// Exported symbols — string constants referenced by CTRM code
 // ============================================
+// These are NSString-like constants that CTRM's binary expects to find in
+// StoreKit. Without them, dyld fails with "symbol not found".
 const char *SKErrorDomain = "SKErrorDomain";
 const char *SKStoreProductParameterITunesItemIdentifier = "SKStoreProductParameterITunesItemIdentifier";
 
 // ============================================
-// iOS 7+ constants missing on iOS 6
-// Our dylib re-exports UIKit/CoreTelephony, so dyld finds these at the
-// correct library ordinal without needing flat namespace.
+// iOS 7+ constants missing on iOS 6 (added in c4fc50d)
 // ============================================
+// CTRM v1.2.0+ references these UIKit and CoreTelephony constants that were
+// added in iOS 7/8. On iOS 6, they don't exist in the system frameworks.
+//
+// Key insight: these constants are bound by library ordinal, not by flat
+// namespace. That means dyld expects to find UIActivityTypeAddToReadingList
+// specifically in UIKit (ordinal N), not in any arbitrary library. Simply
+// defining them here wouldn't work — dyld would still fail because our
+// dylib isn't UIKit.
+//
+// Solution: our dylib is built with LC_REEXPORT_DYLIB for UIKit and
+// CoreTelephony (via -Xlinker -reexport_library in the Makefile). This
+// makes dyld treat our dylib as a UIKit/CoreTelephony replacement — all
+// existing symbols resolve from the real frameworks (re-exported), and
+// these new symbols are found in our dylib at the correct ordinal.
+//
+// This is why UIKit and CoreTelephony are in the redirect list even though
+// they exist on iOS 6 — we need dyld to load our dylib instead, which
+// then re-exports everything from the real framework plus adds these.
 
 // UIKit activity types (iOS 7+)
 __attribute__((visibility("default"))) id UIActivityTypeAddToReadingList = @"com.apple.UIKit.activity.AddToReadingList";
@@ -1195,9 +1395,21 @@ __attribute__((visibility("default"))) id CTRadioAccessTechnologyLTE           =
 __attribute__((visibility("default"))) id CTRadioAccessTechnologyDidChangeNotification = @"CTRadioAccessTechnologyDidChangeNotification";
 
 // ============================================
-// Mini-fishhook: Rebind lazy symbol pointers
-// Patches the __DATA,__la_symbol_ptr section to redirect missing symbols
+// Mini-fishhook: Rebind lazy symbol pointers (added in acd2aaa)
 // ============================================
+// Even though we provide __sincosf_stret/__sincos_stret implementations above,
+// dyld may not find them via normal symbol resolution because the main binary's
+// lazy symbol pointers were set up before our dylib was loaded. The lazy stubs
+// point to dyld_stub_binder which will try to resolve from the original library
+// ordinal (libSystem) and fail.
+//
+// This is a simplified version of Facebook's fishhook library. It walks the
+// Mach-O __DATA segment's lazy and non-lazy symbol pointer sections, looks up
+// each symbol name via the indirect symbol table, and replaces pointers to
+// __sincosf_stret/__sincos_stret with our implementations.
+//
+// We only patch the main binary (filetype MH_EXECUTE) — framework dylibs
+// don't call these functions directly.
 #include <mach-o/nlist.h>
 
 static void rebindSymbolsInImage(const struct mach_header *header, intptr_t slide) {
@@ -1292,11 +1504,25 @@ static void rebindSymbolsInImage(const struct mach_header *header, intptr_t slid
 }
 
 // ============================================
-// SpringBoard patcher — patches CTRM binary on first launch
+// SpringBoard patcher — patches CTRM binary on first launch (d15de36)
 // ============================================
+// When loaded into SpringBoard via MobileSubstrate, this code hooks the
+// app icon tap handler. When the user taps CTRM's icon, we:
+//   1. Find the binary in /var/mobile/Applications/
+//   2. Check if any LC_LOAD_DYLIB entries still reference redirect frameworks
+//   3. If so: back up the original binary, rewrite the paths in-place to
+//      point to /usr/lib/iOS7Stubs.dylib, and re-sign with ldid
+//   4. Let the launch proceed — the patched binary loads our dylib via dyld
+//
+// This replaced the manual patch_binary tool (patch_binary.c) with an
+// automatic, transparent patching flow. The user just taps the icon and
+// the first launch takes a moment longer while patching happens.
 
 // Mach-O constants (matching patch_binary.c)
 #define PB_MH_MAGIC      0xfeedface
+// FAT_MAGIC in little-endian (how it appears when read into a uint32_t on
+// ARM). An earlier version used 0xcafebabe (big-endian on-disk value) which
+// failed to detect FAT binaries. Fixed in dcae8ce.
 #define PB_FAT_MAGIC     0xbebafeca
 #define PB_CPU_TYPE_ARM   12
 #define PB_CPU_SUBTYPE_ARM_V7  9
@@ -1309,6 +1535,11 @@ static uint32_t pb_swap32(uint32_t v) {
 
 static const char *REPLACEMENT_DYLIB = "/usr/lib/iOS7Stubs.dylib";
 
+// CTRM uses different binary names across versions (generalized in 71247c2):
+//   v1.0.0:         ctrm.premium (FAT armv7+armv6, full iPad UI)
+//   v1.1.0 – v1.6.0: ctrm.release (armv7 thin from v1.1.1+)
+//   v1.7.0 – v1.8.1: ctrm
+//   v1.9.0+:         ctrm (arm64 only — not patchable)
 static const char *CTRM_BUNDLE_NAMES[] = {
     "ctrm.premium", "ctrm.release", "ctrm"
 };
@@ -1341,11 +1572,23 @@ static char *findCTRMBinary(void) {
 }
 
 // Frameworks to redirect through our stubs dylib.
+//
 // Category A: dylib missing from disk AND shared cache on iOS 6
-// Category B: present on iOS 6 but missing iOS 7+ symbols — our dylib
-//             re-exports the real framework and adds the missing symbols
-// NOTE: Accounts, AdSupport, Social are in the iOS 6 dyld shared cache
-//       and DO NOT need redirection. Redirecting them breaks ordinal binding.
+//   StoreKit — dylib exists on disk but fails to load (missing dependencies)
+//   WebKit   — didn't exist until iOS 8
+//
+// Category B: present on iOS 6 but missing iOS 7+ symbols
+//   UIKit         — missing UIActivityTypeAddToReadingList, UIFontDescriptor*, etc.
+//   CoreTelephony — missing CTRadioAccessTechnology* constants
+//   Our dylib uses LC_REEXPORT_DYLIB to re-export the real frameworks so all
+//   existing symbols still resolve, while adding the missing ones.
+//
+// IMPORTANT: Accounts, AdSupport, and Social are in the iOS 6 dyld shared cache
+// and must NOT be redirected. An earlier version (71247c2) included them, which
+// broke dyld ordinal symbol binding — symbols that other frameworks expect to find
+// at specific ordinals in Accounts/AdSupport/Social would instead be looked up in
+// our dylib and fail. This caused a BCOVCuePoint compare: crash at launch on
+// v1.4.2. Fixed by removing them from this list in b616ab2.
 static const char *REDIRECT_FRAMEWORKS[] = {
     // Category A: truly absent (StoreKit dylib not loadable; WebKit added in iOS 8)
     "StoreKit", "WebKit",
@@ -1568,6 +1811,14 @@ static void installSpringBoardHook(void) {
     }
 }
 
+// Main entry point — __attribute__((constructor(1))) runs before main().
+// Priority 1 ensures we run before any other constructors, so hooks are
+// in place before SDK initializers fire.
+//
+// Two execution paths:
+//   SpringBoard: install the app-launch patcher hook, then return
+//   CTRM app:    install runtime hooks, rebind math symbols, register
+//                dyld callback for late-loading SDK classes
 __attribute__((constructor(1))) static void earlyInit(void) {
     const char *prog = getprogname();
     int inSpringBoard = (prog && strstr(prog, "SpringBoard"));
@@ -1581,7 +1832,9 @@ __attribute__((constructor(1))) static void earlyInit(void) {
     debugLog("constructor");
     installHooks();
 
-    // Rebind missing math symbols in main binary BEFORE they're lazily resolved
+    // Rebind __sincosf_stret/__sincos_stret in the main binary's lazy symbol
+    // pointer table BEFORE they're lazily resolved by dyld_stub_binder.
+    // Must run early — once a lazy pointer is resolved, it can't be changed.
     uint32_t count = _dyld_image_count();
     for (uint32_t i = 0; i < count; i++) {
         const struct mach_header *mh = _dyld_get_image_header(i);
@@ -1589,7 +1842,9 @@ __attribute__((constructor(1))) static void earlyInit(void) {
         rebindSymbolsInImage(mh, slide);
     }
 
-    // Register dyld callback for late-loading images (IMA SDK, etc.)
+    // Register dyld callback — fires every time a new image (dylib/framework)
+    // is loaded. Used to hook lazily-loaded SDK classes (IMA, HockeyApp,
+    // OneSignal, Branch) that aren't available at launch time.
     _dyld_register_func_for_add_image(imageLoadedCallback);
     debugLog("Registered dyld image callback");
 }
