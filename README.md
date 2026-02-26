@@ -1,13 +1,15 @@
 # Cut the Rope: Magic - iOS 6 Compatibility Kit
 
-Run **Cut the Rope: Magic** (iOS 7+ app) on a jailbroken **iOS 6.1.3** iPad.
+Run **Cut the Rope: Magic** (iOS 7+) on iOS 6.1.3. The only classic Cut the Rope game missing from iOS 6 now runs. Tested on an iPad 2 (iOS 6.1.3) and iPad 4 (iOS 6.1.3, tethered boot).
+
+[![About screen (v1.0.0)](screenshots/IMG_0006_thumb.png)](screenshots/IMG_0006.png) [![Gameplay (v1.0.0)](screenshots/IMG_0007_thumb.png)](screenshots/IMG_0007.png)
 
 ## Compatibility
 
 | Version | Binary | Arch | Launch | Gameplay | Notes |
 |---------|--------|------|--------|----------|-------|
 | 1.0.0 | `ctrm.premium` | FAT (armv7) | Yes | Yes | Full iPad version, fully playable |
-| 1.1.0 | `ctrm.release` | FAT (armv7) | Yes | Untested | |
+| 1.1.0 | `ctrm.release` | FAT (armv7) | Yes | **Freezes** | |
 | 1.1.1 – 1.4.1 | `ctrm.release` | armv7 thin | Yes | Untested | iPhone-only UI (UIDeviceFamily=[1]) |
 | 1.4.2 | `ctrm.release` | armv7 thin | Yes | **Freezes** | Universal UI; freezes entering first level |
 | 1.5.0 – 1.6.0 | `ctrm.release` | armv7 thin | Untested | Untested | Adds AdSupport/Social/WebKit links |
@@ -126,13 +128,3 @@ magic/
     ├── CTRMLogger.plist        # MobileSubstrate filter
     └── deploy-logger.sh        # Build & deploy script
 ```
-
-## Environment
-
-| | Details |
-|---|---|
-| **Target device** | iPad 2, iOS 6.1.3, jailbroken |
-| **App** | Cut the Rope: Magic (`com.zeptolab.ctrm`) |
-| **Tested versions** | 1.0.0 (fully playable), 1.4.0 (playable), 1.4.2 (launches, level freeze) |
-| **Required** | MobileSubstrate, ldid, AppSync |
-| **Optional** | clang (for compiling from source) |
