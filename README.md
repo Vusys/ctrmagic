@@ -1,5 +1,7 @@
 # Cut the Rope: Magic - iOS 6 Compatibility Kit
 
+As it turns out, Claude Code can reverse engineer backwards compatibility for legacy iOS games from crash dumps and bespoke logging tweaks if you give it SSH connections to jailbroken iPads. Neat.
+
 Run **Cut the Rope: Magic** (iOS 7+) on iOS 6.1.3. The only classic Cut the Rope game missing from iOS 6 now runs. Tested on an iPad 2 (iOS 6.1.3) and iPad 4 (iOS 6.1.3, tethered boot).
 
 [![About screen (v1.0.0)](screenshots/IMG_0006_thumb.png)](screenshots/IMG_0006.png) [![Gameplay (v1.0.0)](screenshots/IMG_0007_thumb.png)](screenshots/IMG_0007.png)
