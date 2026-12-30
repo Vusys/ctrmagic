@@ -1,0 +1,17 @@
+name: Build
+
+# Builds the .deb on every push. To release: bump the version, commit, then push a matching tag such as v1.2.
+
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write # to publish releases
+
+jobs:
+  tweak:
+    uses: Vusys/legacy-ios-actions/.github/workflows/tweak.yml@v1

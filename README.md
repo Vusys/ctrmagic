@@ -2,7 +2,7 @@
 
 As it turns out, Claude Code can reverse engineer backwards compatibility for legacy iOS games from crash dumps and bespoke logging tweaks if you give it SSH connections to jailbroken iPads. Neat.
 
-Run **Cut the Rope: Magic** (iOS 7+) on iOS 6.1.3. The only classic Cut the Rope game missing from iOS 6 now runs. Tested on an iPad 2 (iOS 6.1.3) and iPad 4 (iOS 6.1.3, tethered boot).
+Run **Cut the Rope: Magic** (iOS 7+) on iOS 6.1.3. The only classic Cut the Rope game missing from iOS 6 now runs. Tested on an iPad 2 (iOS 6.1.3) and iPad 4 (iOS 6.1.3, tethered boot), and as far as the first level on an emulated iPod touch 4G (iOS 6.1.6).
 
 [![About screen (v1.0.0)](screenshots/IMG_0006_thumb.png)](screenshots/IMG_0006.png) [![Gameplay (v1.0.0)](screenshots/IMG_0007_thumb.png)](screenshots/IMG_0007.png)
 
@@ -23,30 +23,17 @@ Run **Cut the Rope: Magic** (iOS 7+) on iOS 6.1.3. The only classic Cut the Rope
 - **v1.4.2 level freeze:** The app launches and menus work, but entering any level causes a freeze. Investigation shows it's not IMA ads, not WKWebView, and not MPMoviePlayer — likely something deeper in the game engine's level-loading code path. The main thread stays responsive (run loop running) but the level never loads.
 - **v1.1.1–1.4.1** have `UIDeviceFamily=[1]` (iPhone only), so they render at iPhone resolution on iPad.
 
-## Quick Install (deb package)
+## Install
 
-```bash
-# On your computer — build the package
-cd deb
-make build-on-device DEVICE=<ip> DEVICE_PASS=alpine
-make deploy DEVICE=<ip> DEVICE_PASS=alpine
+Add `http://vusys.github.io/cydia` as a source in Cydia and install **CTRM iOS 6 Compatibility**, or get the `.deb` from
+[Releases](https://github.com/Vusys/ctrmagic/releases) and run `dpkg -i` on it.
 
-# On the device — install the IPA
-ipainstaller /path/to/ctrm.ipa
-
-# Tap the app icon — the binary is patched automatically on first launch
-```
-
-### Prerequisites
-
-- **MobileSubstrate** (via Cydia)
-- **ldid** (via Cydia)
-- **clang** (org.coolstar.llvm-clang, via Cydia) — for on-device compilation
-- **AppSync** (via Cydia) — for IPA installation
+The game isn't included. You need your own decrypted IPA, and AppSync to install it. The game says it needs iOS 7, so
+either use `ipainstaller`, or set `MinimumOSVersion` to 6.0 in a copy's `Info.plist`.
 
 ### After Install
 
-- Launch Cut the Rope: Magic from SpringBoard
+- Respring, then launch Cut the Rope: Magic
 - First launch: SpringBoard hook patches the binary automatically
 - Debug log: `/tmp/ios7stubs_debug.log`
 - Uninstall: `dpkg -r com.vusys.ctrm-compat` (restores original binary from backup)
@@ -110,17 +97,24 @@ Injected into the CTRM process at launch:
 
 Both dylib copies are the same file. MobileSubstrate loads one for hooks; dyld loads the other for stub symbols.
 
+## Build
+
+You need [Theos](https://theos.dev) and an iPhoneOS 6.1 SDK.
+
+    make package FINALPACKAGE=1
+
+The package goes in `debs/packages`. GitHub builds every push with
+[legacy-ios-actions](https://github.com/Vusys/legacy-ios-actions). To release, change `Version` in `control`, commit,
+then push a matching tag such as `v1.2.1`.
+
 ## Repository Structure
 
 ```
-magic/
-├── README.md
-├── deb/
-│   ├── Makefile                # build-on-device, package, deploy, clean
-│   └── DEBIAN/
-│       ├── control             # Package metadata
-│       ├── postinst            # Signs dylibs after install
-│       └── prerm               # Restores binary backup on removal
+├── control                     # Package metadata
+├── Makefile
+├── layout/DEBIAN/
+│   ├── postinst                # Signs dylibs after install
+│   └── prerm                   # Restores binary backup on removal
 ├── stubs/
 │   ├── iOS7Stubs.m             # Tweak source (stubs + hooks + SpringBoard patcher)
 │   ├── iOS7Stubs.plist         # MobileSubstrate filter
@@ -130,3 +124,7 @@ magic/
     ├── CTRMLogger.plist        # MobileSubstrate filter
     └── deploy-logger.sh        # Build & deploy script
 ```
+
+## Licence
+
+[MIT](LICENSE). Cut the Rope is a trademark of ZeptoLab, who have nothing to do with this project.

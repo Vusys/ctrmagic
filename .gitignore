@@ -22,3 +22,7 @@ patch_binary
 deb/prebuilt/
 deb/stage/
 *.deb
+
+# Theos
+debs/
+.theos/

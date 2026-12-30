@@ -1,6 +1,9 @@
 #!/bin/sh
 # Restore original binary from backup on package removal
 
+# An upgrade runs this too. The game can stay patched, as the new version puts the same files back.
+[ "$1" = remove ] || exit 0
+
 BINARY=""
 for name in ctrm.premium ctrm.release ctrm; do
     for f in /var/mobile/Applications/*/${name}.app/${name}; do
@@ -20,9 +23,5 @@ if [ -n "$BINARY" ] && [ -f "${BINARY}.bak" ]; then
 else
     echo "No backup found or app not installed — skipping restore."
 fi
-
-# Respring to unload the tweak
-echo "Respringing..."
-killall -9 SpringBoard 2>/dev/null || true
 
 exit 0
